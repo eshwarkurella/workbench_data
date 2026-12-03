@@ -6,6 +6,8 @@ Small tools for the workbench Postgres databases.
 - `export_to_s3.py`: every table exported to S3 as Parquet and CSV.
 - `schema_dump.py`: the schema of each database written to `schema/<db>.md`.
 - `defect_breakup.py`: workbench defects split into parent and child, with each vendor defect id, saved to S3.
+- `dl_workbench_map.py`: the NHAI Datalake (DL) defect dump mapped to the workbench parent / child defects.
+- `dl_analysis/`: the profiling scripts behind that mapping (counts only, no raw rows).
 
 ## Setup
 
@@ -86,3 +88,44 @@ of that database exported fine, so `latest/` always holds one complete export. R
 overwrites that day's files.
 
 Each table is read into memory in one go, so a very large table needs a machine with enough RAM.
+
+## DL dump -> workbench parent / child (`dl_workbench_map.py`)
+
+Reads the newest DL dump (`DL_DUMP_PATH`, e.g. `s3://nhai-dhms-uat/data-lake-dump/Clean_RM_Dump/defect_details`)
+and the workbench tables from the latest export (`WORKBENCH_PATH`, the `latest/<db>/` folder of `export_to_s3.py`).
+
+```
+python dl_workbench_map.py                 # inputs from .env, output to S3_ROOT
+python dl_workbench_map.py --local out     # output to a local folder
+python dl_workbench_map.py --dl data/defect_details_031226000_n.csv --workbench data --local out
+```
+
+Only DL rows with a non-blank `vendor_defect_id` are mapped (any source; rows with a blank source are dashcam
+too). Ids are compared after trimming, uppercasing and removing a trailing `_<survey id>`.
+
+- **line parent**: the vendor id is a workbench child's `vendor_defect_id` (the DL carries the parent's first
+  child id, not the `PAR-…` id) or a `PAR-…` id, and that parent has children. The DL row is the parent and keeps
+  its DL `defect_id`. All children of that parent go to `line_children`, also those the DL does not have.
+- **point**: the vendor id is a workbench defect without children (`<vendor id>_<survey id>`).
+- **unmatched**: the vendor id is not in the workbench.
+
+Output under `<S3_ROOT>/dl_workbench_map/year=…/month=…/day=…/` and `…/dl_workbench_map/latest/`
+(Parquet and CSV, per `EXPORT_FORMATS`):
+
+| file | one row per | key columns |
+|---|---|---|
+| `line_parents` | DL line parent | DL columns, `workbench_parent_id`, `matched_via`, `child_count`, `children_in_dl`, `children_from_workbench_only`, `start/end_chainage_km`, `wb_parent_*` |
+| `line_children` | workbench child of a line parent | `parent_dl_defect_id`, `child_id`, `position`, `is_middle`, `child_vendor_defect_id`, `child_in_dl`, `is_dl_parent_row`, `survey_id`, `wb_*` (child `data`) |
+| `points` | DL point defect | DL columns, `workbench_defect_id`, `matched_via`, `start/end_chainage_km`, `wb_*` |
+| `unmatched` | DL row whose vendor id is not in the workbench | DL columns, `reason` |
+| `summary.json` | | counts by kind and source |
+
+On the 03-12-2026 dump: 5,574 rows with a vendor id -> 2,039 line parents (1,736 DASHCAM) with 2,291 children
+(252 from the workbench only), 2,650 points (2,197 DASHCAM), 885 unmatched (883 DASHCAM).
+
+Still to do: shape the outputs to the DHMS target tables; rows without a vendor id (pass-through); the
+"Other" -> clean (defect type, asset name) map.
+
+The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
+`data/defect_details_*.csv` and `data/public.workbench_defects.csv` / `public.workbench_defect_children.csv`.
+
