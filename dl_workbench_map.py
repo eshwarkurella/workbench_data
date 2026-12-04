@@ -244,17 +244,12 @@ def upc_table(mup):
 
 
 def type_table(mdt):
-    """{type key: master_defect_type row}, keyed on defect_name and on asset_type + defect_name
-    (the workbench writes '<asset>_<defect>'). Active rows detectable by dashcam win when a name repeats."""
+    """{cleaned defect_name: master_defect_type row} (first row when a name repeats)."""
     out = {}
     if mdt is None:
         return out
-    rows = mdt.to_dict("records")
-    rows.sort(key=lambda r: (not _truthy(r.get("is_active") or "true"),
-                             not _truthy(r.get("detectable_by_dashcam") or "true")))
-    for r in rows:
+    for r in mdt.to_dict("records"):
         out.setdefault(key(r.get("defect_name")), r)
-        out.setdefault(key(f"{r.get('asset_type') or ''}{r.get('defect_name') or ''}"), r)
     out.pop("", None)
     return out
 
@@ -292,11 +287,10 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     v.loc[direct.isna() & via_child.notna(), "matched_via"] = "child vendor_defect_id"
     v["start_chainage_m"] = chainage_m(v["start_chainage"])
     v["end_chainage_m"] = chainage_m(v["end_chainage"])
-    # defect type: defect_type_clean when the DL has it, else the DL defect_type as it is
-    clean = v["defect_type_clean"] if "defect_type_clean" in v else pd.Series(None, index=v.index)
-    v["_type"] = clean.where(clean.notna() & clean.astype(str).str.strip().ne(""), v["defect_type"])
-    # ids from the master tables
+    # defect type: the DL defect_type, cleaned (case / spaces / separators ignored), matched to
+    # master_defect_type.defect_name -> defect_type_id = asset_type_id = id, asset name = asset_type
     types, upcs = type_table(mdt), upc_table(mup)
+    v["_type"] = v["defect_type"]
     v["_t"] = v["_type"].map(lambda t: types.get(key(t)))
     v["_u"] = v["ucc"].map(lambda u: upcs.get(key(u)))
 
@@ -325,12 +319,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["workbench_parent_id"] = par["workbench_parent_id"]
     P["matched_via"] = par["matched_via"]
     P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
-    P["metadata"] = [json.dumps({"defect_type": t, "dl_defect_type": dt, "defect_type_clean": c, "asset_name": a,
-                                 "dl_asset_name": da, "workbench": parse_json(wd_data.get(w))},
-                                ensure_ascii=False, default=str)
-                     for t, dt, c, a, da, w in zip(par["_type"], par["defect_type"], par["defect_type_clean"],
-                                                   field(par["_t"], "asset_type"), par["asset_name"],
-                                                   par["workbench_parent_id"])]
+    P["metadata"] = [json.dumps({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
+                                 "workbench": parse_json(wd_data.get(w))}, ensure_ascii=False, default=str)
+                     for t, c, a, da, w in zip(par["defect_type"], par["defect_type_clean"],
+                                               field(par["_t"], "asset_type"), par["asset_name"],
+                                               par["workbench_parent_id"])]
     for c in PARENT_DL_EXTRA:
         P[c] = par[c] if c in par else None
     P = P.rename(columns={"defect_id": "dl_defect_id"})
@@ -349,10 +342,10 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     C["source_system"] = ch["parent_id"].map(pinfo["source"])
     C["record_level"] = "CHILD"
     wbc = wb_columns(ch["data"])
-    # defect type: the child's own workbench defectType, else the parent's (kept in metadata for the id lookup)
+    # defect type: the parent's (the DL has no row for most children)
     own = ch["data"].map(lambda s: parse_json(s).get("defectType"))
-    ctype = own.where(own.notna() & own.astype(str).str.strip().ne(""), ch["parent_id"].map(pinfo["_type"]))
-    ct = ctype.map(lambda t: types.get(key(t)))
+    ctype = ch["parent_id"].map(pinfo["_type"])
+    ct = ch["parent_id"].map(pinfo["_t"])
     C["defect_type_id"] = field(ct, "id")
     C["asset_type_id"] = field(ct, "id")
     C["metadata"] = [json.dumps({"defect_type": t, "wb_defect_type": w, "asset_name": a,

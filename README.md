@@ -116,9 +116,9 @@ its own workbench `defectType` (else the parent's). The DL `defect_type` stays i
 `dl_defect_type` (parents).
 
 Table schema: `sql/dl_workbench_map_tables.sql` (columns in the same order as the output files). Defect type and
-asset name are not columns. Ids come from `MASTER_PATH`: `master_defect_type` (the defect type, i.e.
-`defect_type_clean` else DL `defect_type`, matched on `defect_name` or `asset_type` + `defect_name`, ignoring case and
-separators -> `defect_type_id` = `asset_type_id` = `id`, asset name = `asset_type`) and `master_upc_project` (DL `ucc`
+asset name are not columns. Ids come from `MASTER_PATH`: `master_defect_type` (DL `defect_type`, cleaned
+(case / spaces / separators ignored), matched on `defect_name` -> `defect_type_id` = `asset_type_id` = `id`, asset name =
+`asset_type`; children take the parent's) and `master_upc_project` (DL `ucc`
 matched on `upc`, then `alternate_upcs` -> `nh_number`, `region_id`, `piu_id`, `state_id`, `contractor_id`, `ae_ie_id`,
 zone ids; `upc_id` = `id` on points). Children take the parent's UPC ids. Text values stay in `raw_payload` /
 `metadata`; misses are listed in `summary.json`.
