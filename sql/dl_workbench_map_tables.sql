@@ -52,6 +52,7 @@ CREATE TABLE master_line_dl (
     nsv_zone_id                     bigint,
     region_id                       bigint,
     piu_id                          bigint,
+    state_id                        bigint,
     assignment_error                text,
     record_level                    text,  -- 'PARENT'
     current_status                  text,  -- DL defect_status
@@ -124,6 +125,7 @@ CREATE TABLE child_line_dl (
     nsv_zone_id                     bigint,
     region_id                       bigint,
     piu_id                          bigint,
+    state_id                        bigint,
     assignment_error                text,
     record_level                    text,  -- 'CHILD'
     current_status                  text,  -- workbench child status
