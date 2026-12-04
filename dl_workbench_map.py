@@ -389,7 +389,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     M["state_id"] = field(pts["_u"], "state_id")
     M["defect_type_id"] = field(pts["_t"], "id")
     M["asset_type_id"] = field(pts["_t"], "id")
-    M["defect_image"] = pdata.map(lambda d: d.get("imageUrl"))
+    # images: the DL's own when the dump has them, else the workbench image
+    dl_img = pts["defect_image"] if "defect_image" in pts else pd.Series(None, index=pts.index)
+    M["defect_image"] = dl_img.where(dl_img.notna(), pdata.map(lambda d: d.get("imageUrl")))
+    if "atr_image" in pts:
+        M["atr_image"] = pts["atr_image"]
     M["raw_payload"] = [
         json.dumps({"defect_type": r["_type"], "asset_name": (r["_t"] or {}).get("asset_type"),
                     "dl": {c: r[c] for c in dl_cols},
@@ -463,6 +467,8 @@ def main():
 
     dl_file = resolve_latest(dl_path)
     dl = read_any(dl_file)
+    # header spelling differs between dumps ('Vendor Defect Id' vs 'vendor_defect_id'): use snake_case
+    dl.columns = [re.sub(r"[^0-9a-z]+", "_", str(c).strip().lower()).strip("_") for c in dl.columns]
     wd = read_workbench_table(wb_path, "public.workbench_defects")
     wc = read_workbench_table(wb_path, "public.workbench_defect_children")
     if vid_col not in dl.columns:

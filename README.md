@@ -141,23 +141,28 @@ Still to do: final child table schema; rows without a vendor id (pass-through); 
 The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
 `data/defect_details_*.csv` and `data/public.workbench_defects.csv` / `public.workbench_defect_children.csv`.
 
-## Push to DHMS Postgres (`dl_push.py`)
+## Push to DHMS Postgres (`dl_push.py`) - daily sync
 
-Pushes `master_line_dl` and `child_line_dl` from `<S3_ROOT>/dl_workbench_map/latest/` (or `--from <folder>`) into
-`TARGET_DB_NAME` (`TARGET_DB_*` in `.env`). `master_point` is not pushed yet.
+Syncs `master_line_dl` and `child_line_dl` from `<S3_ROOT>/dl_workbench_map/latest/` (or `--from <folder>`) into
+`TARGET_DB_NAME` (`TARGET_DB_*` in `.env`), comparing with the rows already in the database. `master_point` is not
+pushed yet.
 
 ```
-python dl_push.py                    # dry run: inserts inside a transaction, then rolls back
+python dl_push.py                    # dry run: everything inside a transaction, then rolled back
 python dl_push.py --apply            # write
-python dl_push.py --apply --replace  # parents already pushed (and their children) deleted and re-inserted
 ```
 
-- Only parents whose UPC is in `master_upc_project` (`metadata.upc_project_id`), and their children.
-- Only the columns the target table has (read from the database); `id` is left to the database. The report lists
-  output columns the table lacks and table columns left empty; a NOT NULL column without a value stops the run.
+- Keys: `master_line_dl.workbench_parent_id`, `child_line_dl.child_id`.
+- New (not in the table) -> inserted. Only parents whose UPC is in `master_upc_project`, and their children.
+- In the table, `current_status` changed -> status updated (`updated_at = now()`). A row marked deleted that is back
+  in the dump is un-deleted.
+- In the table, not in today's dump -> `is_deleted = true`, `deleted_at = now()` (soft delete); a gone parent's
+  children too. A row skipped only because its UPC is not in the master is not marked deleted.
+- Safety: if more than `MAX_DELETE_SHARE` (default 0.2) of the active rows would be marked deleted (e.g. a broken
+  dump), the run stops; rerun with `--allow-mass-delete` if it is right.
+- Only the columns the target table has (read from the database); `id` is left to the database. Columns empty in
+  every row are not sent (DB default applies); a NOT NULL column without a value or default stops the run.
 - Child -> parent: a numeric / uuid `child_line_dl.parent_id` gets the parent's database `id`; a text one gets the
   workbench parent id.
-- Re-runs: parents already in the table (same `workbench_parent_id`, else `dl_defect_id`) are skipped with their
-  children, unless `--replace`. `--apply` refuses to run when the parent table has neither column.
 - Report: `reports/dl_push_<time>.json`.
 
