@@ -5,19 +5,24 @@ Inputs (.env, local or s3://):
                         e.g. s3://nhai-dhms-uat/data-lake-dump/Clean_RM_Dump/defect_details
     WORKBENCH_PATH      folder with public.workbench_defects and public.workbench_defect_children
                         (.parquet preferred, else .csv), i.e. the latest/<db>/ folder of export_to_s3.py
+    MATCH_SOURCES       DL sources to map (default DASHCAM); blank = every row with a vendor id
 
-Only DL rows with a non-blank vendor_defect_id are mapped (any source). The vendor id is compared after
+Only DL rows of MATCH_SOURCES with a non-blank vendor_defect_id are mapped. The vendor id is compared after
 trimming, uppercasing and removing a trailing _<survey id>:
     line parent  the vendor id is a workbench PAR-… id, or the vendor_defect_id of a workbench child
-                 (the DL carries the first child's id), and that parent has children. The DL row is the
-                 parent and keeps its DL defect_id; every workbench child of that parent is written to
-                 line_children, also the children the DL does not have.
+                 (the DL carries one child's id), and that parent has children. The DL row is the parent;
+                 every workbench child of that parent goes to the child table, also those the DL lacks.
     point        the vendor id is a workbench defect without children.
     unmatched    the vendor id is not in the workbench.
 
-Output, under S3_ROOT (or --local folder):
-    <root>/dl_workbench_map/year=…/month=…/day=…/   and   <root>/dl_workbench_map/latest/
-        line_parents, line_children, points, unmatched (.parquet / .csv, EXPORT_FORMATS), summary.json
+Output, under S3_ROOT (or --local folder), in <root>/dl_workbench_map/year=…/month=…/day=…/ and …/latest/
+(.parquet / .csv per EXPORT_FORMATS):
+    master_point          master point table columns; DL row + workbench data in raw_payload (JSON)
+    master_line_dl        master_line_dl columns + extra columns (DL and wb_* workbench values)
+    master_line_dl_child  one row per workbench child; parent_id = workbench parent id (PAR-…), which is
+                          workbench_parent_id in master_line_dl
+    unmatched             DL rows whose vendor id is not in the workbench
+    summary.json
 
 Usage:
     python dl_workbench_map.py                              # paths from .env, output to S3_ROOT
@@ -46,6 +51,30 @@ OUT_DIR = "dl_workbench_map"
 DATA_EXT = (".csv", ".parquet", ".xlsx", ".xls")
 SURVEY_ID = os.getenv("SURVEY_ID_REGEX") or r"N/[0-9]{5}/[0-9]{5}/[A-Z]{2}_[0-9]{3}_[0-9]{6}"
 SUFFIX_RE = re.compile(rf"_{SURVEY_ID}$")
+
+# ── target table columns (in table order) ────────────────────────────────────────────────────────────────
+POINT_COLS = [
+    "id", "defect_type", "source_system", "piu_id", "created_at", "updated_at", "defect_id", "defect_code",
+    "ro", "piu", "state", "latitude", "longitude", "start_chainage", "end_chainage", "start_chainage_m",
+    "end_chainage_m", "defect_raised_date", "defect_closed_date", "atr_status", "asset_name", "defect_image",
+    "atr_image", "raw_payload", "state_id", "upc_id", "defect_type_id", "upc", "defect_status", "ro_id",
+    "asset_type_id", "survey_vendor_id",
+]
+LINE_COLS = [
+    "id", "defect_reference_id", "upc", "nh_number", "defect_type", "source_system", "contractor_id",
+    "ae_ie_id", "nsv_zone_id", "region_id", "piu_id", "assignment_error", "record_level", "current_status",
+    "tat_seconds_total", "tat_started_at", "tat_paused_at", "tat_accumulated_paused_seconds",
+    "tat_extension_seconds", "tat_due_at", "is_breached", "dedupe_close_validated", "last_reminder_at",
+    "created_by", "updated_by", "created_at", "updated_at", "metadata", "dams_zone_id", "das_zone_id",
+    "nsv_defect_id", "nsv_defect_base", "nsv_defect_level", "is_deleted", "deleted_at", "deleted_by",
+    "penalty_breach_at",
+]
+# extra DL columns kept on the parent (master_line_dl)
+PARENT_DL_EXTRA = [
+    "defect_id", "defect_code", "vendor_defect_id", "survey_id", "defect_type_clean", "asset_name", "ro",
+    "piu", "state", "latitude", "longitude", "start_chainage", "end_chainage", "start_chainage_m",
+    "end_chainage_m", "defect_raised_date", "defect_closed_date", "atr_status", "defect_status",
+]
 
 
 # ── reading local or s3:// ───────────────────────────────────────────────────────────────────────────────
@@ -113,8 +142,11 @@ def read_any(path):
 def read_any_local(path):
     p = path.lower()
     if p.endswith(".csv"):
-        return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
-    df = pd.read_parquet(path) if p.endswith(".parquet") else pd.read_excel(path, dtype=str)
+        df = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+    elif p.endswith(".parquet"):
+        df = pd.read_parquet(path)
+    else:
+        df = pd.read_excel(path, dtype=str)
     df = df.astype(object).where(df.notna(), None)
     return df.apply(lambda c: c.map(lambda v: None if v is None else str(v)))
 
@@ -133,35 +165,60 @@ def norm(s):
     return s.str.strip().str.upper()
 
 
-def flatten_data(series, prefix):
-    """workbench `data` JSON -> one column per top-level key (nested objects kept as JSON text)."""
-    recs = series.map(lambda s: json.loads(s) if isinstance(s, str) and s.strip() else {})
+def parse_json(s):
+    try:
+        return json.loads(s) if isinstance(s, str) and s.strip() else {}
+    except ValueError:
+        return {}
+
+
+def snake(k):
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", k).lower()
+
+
+def wb_columns(data_series):
+    """workbench `data` JSON -> wb_<snake_case key> columns (nested objects kept as JSON text)."""
+    recs = data_series.map(parse_json)
     df = pd.DataFrame(
-        [{k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v) for k, v in r.items()}
-         for r in recs],
-        index=series.index,
+        [{f"wb_{snake(k)}": (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)
+          for k, v in r.items()} for r in recs],
+        index=data_series.index,
     )
-    return df.add_prefix(prefix)
+    for side in ("start", "end"):
+        col = f"wb_{side}_chainage"
+        if col in df:
+            df[f"{col}_m"] = chainage_m(df[col])
+    return df
 
 
-def chainage_km(s):
-    """'20 + 099' -> 20.099; plain numbers are kept."""
-    t = s.astype("string").str.replace(" ", "", regex=False)
-    m = t.str.extract(r"^(\d+)\+(\d+(?:\.\d+)?)$")
-    plus = pd.to_numeric(m[0], errors="coerce") + pd.to_numeric(m[1], errors="coerce") / 1000
-    return plus.fillna(pd.to_numeric(t, errors="coerce")).round(3)
+def chainage_m(s):
+    """'20 + 099' / '20+099' -> 20099 (metres); a plain number is taken as km."""
+    t = s.astype(object).where(s.notna(), None).map(lambda x: None if x is None else str(x).replace(" ", ""))
+    num = lambda x: pd.to_numeric(x, errors="coerce").astype("float64")
+    m = t.str.extract(r"^(\d+(?:\.\d+)?)\+(\d+(?:\.\d+)?)$")
+    v = num(m[0]) * 1000 + num(m[1])
+    v = v.fillna(num(t) * 1000).round(3)
+    return v.astype("Int64") if (v.dropna() % 1 == 0).all() else v
+
 
 
 # ── mapping ──────────────────────────────────────────────────────────────────────────────────────────────
-def build(dl, wd, wc, vid_col="vendor_defect_id"):
-    """Returns (line_parents, line_children, points, unmatched, summary)."""
-    v = dl[dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")].copy()
+def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",)):
+    """Returns ({output name: DataFrame}, summary)."""
+    dl_cols = list(dl.columns)
+    has_vid = dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")
+    in_src = dl["source"].fillna("").str.strip().str.upper().isin({s.upper() for s in sources}) if sources \
+        else pd.Series(True, index=dl.index)
+    v = dl[has_vid & in_src].copy()
+    # trim leading / trailing spaces in every DL text value (e.g. "Other      " -> "Other"); blank -> None
+    for c in dl_cols:
+        v[c] = v[c].map(lambda x: (x.strip() or None) if isinstance(x, str) else x)
     v["_key"] = norm(v[vid_col])
     wc = wc.copy()
     wd = wd.copy()
     wc["_key"] = norm(wc["vendor_defect_id"])
     wd["_key"] = norm(wd["defect_id"])
-    wd_i = wd.set_index("defect_id")
+    wd_data = dict(zip(wd["defect_id"], wd["data"]))
 
     kids_n = wc.groupby("parent_id").size()
     has_kids = wd[wd["defect_id"].isin(kids_n.index)]
@@ -171,78 +228,123 @@ def build(dl, wd, wc, vid_col="vendor_defect_id"):
     v["matched_via"] = None
     v.loc[direct.notna(), "matched_via"] = "parent id"
     v.loc[direct.isna() & via_child.notna(), "matched_via"] = "child vendor_defect_id"
+    v["start_chainage_m"] = chainage_m(v["start_chainage"])
+    v["end_chainage_m"] = chainage_m(v["end_chainage"])
+    # defect type: defect_type_clean when the DL has it, else the DL defect_type as it is
+    clean = v["defect_type_clean"] if "defect_type_clean" in v else pd.Series(None, index=v.index)
+    v["_type"] = clean.where(clean.notna() & clean.astype(str).str.strip().ne(""), v["defect_type"])
 
-    # ---- line parents (one DL row per workbench parent) ----
-    parents = v[v["workbench_parent_id"].notna()].copy()
-    dup = parents["workbench_parent_id"].duplicated(keep="first")
-    parents = parents[~dup]
+    # ---- line parents: one DL row per workbench parent ----
+    par = v[v["workbench_parent_id"].notna()]
+    par = par[~par["workbench_parent_id"].duplicated(keep="first")].copy()
 
-    # ---- line children: every workbench child of those parents ----
+    # ---- children: every workbench child of those parents ----
     dl_by_key = dict(zip(v["_key"], v["defect_id"]))
-    ch = wc[wc["parent_id"].isin(parents["workbench_parent_id"])].copy()
-    pmap = parents.set_index("workbench_parent_id")
-    ch.insert(0, "parent_dl_defect_id", ch["parent_id"].map(pmap["defect_id"]))
-    ch.insert(1, "parent_dl_vendor_defect_id", ch["parent_id"].map(pmap[vid_col]))
-    ch = ch.rename(columns={"parent_id": "workbench_parent_id", "vendor_defect_id": "child_vendor_defect_id",
-                            "created_by": "wb_created_by", "created_at": "wb_created_at"})
+    ch = wc[wc["parent_id"].isin(par["workbench_parent_id"])].copy()
     ch["child_in_dl"] = ch["_key"].isin(dl_by_key.keys())
     ch["child_dl_defect_id"] = ch["_key"].map(dl_by_key)
-    ch["is_dl_parent_row"] = (ch["child_dl_defect_id"] == ch["parent_dl_defect_id"]).fillna(False)
-    ch["survey_id"] = ch["child_id"].str.extract(rf"_({SURVEY_ID})$")[0]
-    ch["_pos"] = pd.to_numeric(ch["position"], errors="coerce")
-    ch = pd.concat([ch.drop(columns=["data", "_key"]), flatten_data(ch["data"], "wb_")], axis=1)
-    ch = ch.sort_values(["parent_dl_defect_id", "_pos", "child_id"]).drop(columns="_pos")
+    in_dl = ch.groupby("parent_id")["child_in_dl"].sum()
 
-    in_dl = ch.groupby("workbench_parent_id")["child_in_dl"].sum()
-    parents["child_count"] = parents["workbench_parent_id"].map(kids_n).astype(int)
-    parents["children_in_dl"] = parents["workbench_parent_id"].map(in_dl).fillna(0).astype(int)
-    parents["children_from_workbench_only"] = parents["child_count"] - parents["children_in_dl"]
-    parents["start_chainage_km"] = chainage_km(parents["start_chainage"])
-    parents["end_chainage_km"] = chainage_km(parents["end_chainage"])
-    parents = pd.concat([parents.drop(columns="_key"),
-                         flatten_data(parents["workbench_parent_id"].map(wd_i["data"]), "wb_parent_")], axis=1)
+    # master_line_dl
+    P = pd.DataFrame(None, index=par.index, columns=LINE_COLS, dtype=object)
+    P["upc"] = par["ucc"]
+    P["defect_type"] = par["_type"]
+    P["source_system"] = par["source"]
+    P["record_level"] = "PARENT"
+    P["current_status"] = par["defect_status"]
+    P["workbench_parent_id"] = par["workbench_parent_id"]
+    P["matched_via"] = par["matched_via"]
+    P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
+    P["children_in_dl"] = par["workbench_parent_id"].map(in_dl).fillna(0).astype(int)
+    P["children_from_workbench_only"] = P["child_count"] - P["children_in_dl"]
+    P["dl_defect_type"] = par["defect_type"]
+    for c in PARENT_DL_EXTRA:
+        P[c] = par[c] if c in par else None
+    P = P.rename(columns={"defect_id": "dl_defect_id"})
+    P = pd.concat([P, wb_columns(par["workbench_parent_id"].map(wd_data))], axis=1)
+
+    # master_line_dl_child
+    pinfo = par.set_index("workbench_parent_id")
+    C = pd.DataFrame(None, index=ch.index, columns=["id", "parent_id", "child_id"] + LINE_COLS[1:], dtype=object)
+    C["parent_id"] = ch["parent_id"]
+    C["child_id"] = ch["child_id"]
+    C["upc"] = ch["parent_id"].map(pinfo["ucc"])
+    C["source_system"] = ch["parent_id"].map(pinfo["source"])
+    C["record_level"] = "CHILD"
+    wbc = wb_columns(ch["data"])
+    # the child's own workbench type, else the parent's
+    own = wbc["wb_defect_type"] if "wb_defect_type" in wbc else pd.Series(None, index=ch.index)
+    C["defect_type"] = own.where(own.notna() & own.astype(str).str.strip().ne(""),
+                                 ch["parent_id"].map(pinfo["_type"]))
+    C["current_status"] = wbc.get("wb_status")
+    C["parent_dl_defect_id"] = ch["parent_id"].map(pinfo["defect_id"])
+    C["position"] = ch["position"]
+    C["is_middle"] = ch["is_middle"]
+    C["child_vendor_defect_id"] = ch["vendor_defect_id"]
+    C["child_in_dl"] = ch["child_in_dl"]
+    C["child_dl_defect_id"] = ch["child_dl_defect_id"]
+    C["is_dl_parent_row"] = (ch["child_dl_defect_id"] == C["parent_dl_defect_id"]).fillna(False)
+    C["survey_id"] = ch["child_id"].str.extract(rf"_({SURVEY_ID})$")[0]
+    C["wb_created_by"] = ch.get("created_by")
+    C["wb_created_at"] = ch.get("created_at")
+    C = pd.concat([C, wbc], axis=1)
+    C["_pos"] = pd.to_numeric(C["position"], errors="coerce")
+    C = C.sort_values(["parent_id", "_pos", "child_id"]).drop(columns="_pos")
 
     # ---- points: workbench defect without children ----
     rest = v[v["workbench_parent_id"].isna()].copy()
     no_kids = wd[~wd["defect_id"].isin(kids_n.index)]
     rest["workbench_defect_id"] = rest["_key"].map(dict(zip(no_kids["_key"], no_kids["defect_id"])))
-    points = rest[rest["workbench_defect_id"].notna()].copy()
-    exact = points[vid_col].str.strip().str.upper() == points["workbench_defect_id"].str.upper()
-    points["matched_via"] = exact.map({True: "exact", False: "without _<survey id>"})
-    points["start_chainage_km"] = chainage_km(points["start_chainage"])
-    points["end_chainage_km"] = chainage_km(points["end_chainage"])
-    points = pd.concat([points.drop(columns=["_key", "workbench_parent_id"]),
-                        flatten_data(points["workbench_defect_id"].map(wd_i["data"]), "wb_")], axis=1)
+    pts = rest[rest["workbench_defect_id"].notna()].copy()
+    exact = pts[vid_col].str.strip().str.upper() == pts["workbench_defect_id"].str.upper()
+    pts["matched_via"] = exact.map({True: "exact", False: "without _<survey id>"})
+    pdata = pts["workbench_defect_id"].map(wd_data).map(parse_json)
+
+    M = pd.DataFrame(None, index=pts.index, columns=POINT_COLS, dtype=object)
+    for c in ["defect_id", "defect_code", "ro", "piu", "state", "latitude", "longitude", "start_chainage",
+              "end_chainage", "start_chainage_m", "end_chainage_m", "defect_raised_date", "defect_closed_date",
+              "atr_status", "asset_name", "defect_type", "defect_status"]:
+        M[c] = pts[c]
+    M["defect_type"] = pts["_type"]
+    M["source_system"] = pts["source"]
+    M["upc"] = pts["ucc"]
+    M["defect_image"] = pdata.map(lambda d: d.get("imageUrl"))
+    M["raw_payload"] = [
+        json.dumps({"dl": {c: r[c] for c in dl_cols},
+                    "workbench": {"defect_id": r["workbench_defect_id"], "matched_via": r["matched_via"], **d}},
+                   ensure_ascii=False, default=str)
+        for (_, r), d in zip(pts.iterrows(), pdata)
+    ]
 
     # ---- unmatched ----
-    unmatched = v[~v.index.isin(parents.index) & ~v.index.isin(points.index)].copy()
-    unmatched["reason"] = "vendor id not in workbench"
-    unmatched.loc[unmatched["workbench_parent_id"].notna(), "reason"] = "second DL row for an already matched parent"
-    unmatched = unmatched.drop(columns=["_key", "workbench_parent_id", "matched_via"])
+    um = v[~v.index.isin(par.index) & ~v.index.isin(pts.index)].copy()
+    um["reason"] = "vendor id not in workbench"
+    um.loc[um["workbench_parent_id"].notna(), "reason"] = "second DL row for an already matched parent"
+    U = um[dl_cols + ["reason"]]
 
-    by_src = lambda df: df["source"].fillna("<blank>").value_counts().to_dict()
+    by_src = lambda s: s.fillna("<blank>").value_counts().to_dict()
     summary = {
         "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "match_sources": list(sources) if sources else "all (vendor id not blank)",
         "dl_rows": int(len(dl)),
-        "dl_rows_with_vendor_id": int(len(v)),
-        "line_parents": int(len(parents)),
-        "line_parents_by_source": by_src(parents),
-        "line_parents_matched_via": parents["matched_via"].value_counts().to_dict(),
-        "line_children": int(len(ch)),
-        "line_children_in_dl": int(ch["child_in_dl"].sum()),
-        "line_children_from_workbench_only": int((~ch["child_in_dl"]).sum()),
-        "parents_by_child_count": {str(k): int(n) for k, n in parents["child_count"].value_counts().sort_index().items()},
-        "points": int(len(points)),
-        "points_by_source": by_src(points),
-        "points_matched_via": points["matched_via"].value_counts().to_dict(),
-        "unmatched": int(len(unmatched)),
-        "unmatched_by_source": by_src(unmatched),
-        "unmatched_by_reason": unmatched["reason"].value_counts().to_dict(),
-        "check_parents_points_unmatched": int(len(parents) + len(points) + len(unmatched)),
-        "parents_by_defect_type_clean": parents["defect_type_clean"].fillna("<blank>").value_counts().to_dict(),
-        "points_by_defect_type_clean": points["defect_type_clean"].fillna("<blank>").value_counts().to_dict(),
+        "dl_rows_with_vendor_id": int(has_vid.sum()),
+        "dl_rows_with_vendor_id_other_sources_skipped": int((has_vid & ~in_src).sum()),
+        "dl_rows_mapped": int(len(v)),
+        "master_line_dl": int(len(P)),
+        "master_line_dl_by_source": by_src(P["source_system"]),
+        "master_line_dl_child": int(len(C)),
+        "children_in_dl": int(C["child_in_dl"].sum()),
+        "children_from_workbench_only": int((~C["child_in_dl"]).sum()),
+        "parents_by_child_count": {str(k): int(n) for k, n in P["child_count"].value_counts().sort_index().items()},
+        "master_point": int(len(M)),
+        "master_point_by_source": by_src(M["source_system"]),
+        "unmatched": int(len(U)),
+        "unmatched_by_reason": U["reason"].value_counts().to_dict(),
+        "check_parents_points_unmatched": int(len(P) + len(M) + len(U)),
+        "parents_by_defect_type_clean": P["defect_type_clean"].fillna("<blank>").value_counts().to_dict(),
     }
-    return parents, ch, points, unmatched, summary
+    out = {"master_point": M, "master_line_dl": P, "master_line_dl_child": C, "unmatched": U}
+    return {k: df.reset_index(drop=True) for k, df in out.items()}, summary
 
 
 # ── main ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -259,6 +361,8 @@ def main():
     if not dl_path or not wb_path:
         sys.exit("Set DL_DUMP_PATH and WORKBENCH_PATH in .env (or pass --dl / --workbench).")
     vid_col = os.getenv("DL_VENDOR_ID_COLUMN", "").strip() or "vendor_defect_id"
+    src_setting = os.getenv("MATCH_SOURCES")
+    sources = tuple(s.strip() for s in (src_setting if src_setting is not None else "DASHCAM").split(",") if s.strip())
 
     target = make_target(a.local)
     d = datetime.fromisoformat(a.date).date() if a.date else datetime.now(timezone.utc).date()
@@ -272,12 +376,11 @@ def main():
     if vid_col not in dl.columns:
         sys.exit(f"Column {vid_col!r} not in the DL dump (set DL_VENDOR_ID_COLUMN). Columns: {list(dl.columns)}")
 
-    parents, ch, points, unmatched, summary = build(dl, wd, wc, vid_col)
+    outputs, summary = build(dl, wd, wc, vid_col, sources)
     summary = {"dl_file": dl_file, "workbench_path": wb_path, **summary}
 
     with tempfile.TemporaryDirectory() as tmp:
-        for name, df in [("line_parents", parents), ("line_children", ch), ("points", points),
-                         ("unmatched", unmatched)]:
+        for name, df in outputs.items():
             for f in write_files(df, tmp, name):
                 target.upload(os.path.join(tmp, f), *day_parts, f)
                 os.remove(os.path.join(tmp, f))
@@ -287,9 +390,9 @@ def main():
         target.upload(sp, *day_parts, "summary.json")
     target.replace_folder(day_parts, latest)
 
-    show = ["dl_file", "dl_rows", "dl_rows_with_vendor_id", "line_parents", "line_parents_by_source",
-            "line_children", "line_children_from_workbench_only", "points", "points_by_source", "unmatched",
-            "unmatched_by_source", "check_parents_points_unmatched"]
+    show = ["dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
+            "dl_rows_mapped", "master_line_dl", "master_line_dl_child", "children_from_workbench_only",
+            "master_point", "unmatched", "check_parents_points_unmatched"]
     print(json.dumps({k: summary[k] for k in show}, indent=2))
     print(f"Formats {', '.join(FORMATS)}\n  written to {target.show(*day_parts)}\n  latest     {target.show(*latest)}")
 

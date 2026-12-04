@@ -100,32 +100,34 @@ python dl_workbench_map.py --local out     # output to a local folder
 python dl_workbench_map.py --dl data/defect_details_031226000_n.csv --workbench data --local out
 ```
 
-Only DL rows with a non-blank `vendor_defect_id` are mapped (any source; rows with a blank source are dashcam
-too). Ids are compared after trimming, uppercasing and removing a trailing `_<survey id>`.
+Mapped: DL rows of `MATCH_SOURCES` (default `DASHCAM`; blank = every source) with a non-blank
+`vendor_defect_id`. Ids are compared after trimming, uppercasing and removing a trailing `_<survey id>`.
 
-- **line parent**: the vendor id is a workbench child's `vendor_defect_id` (the DL carries the parent's first
-  child id, not the `PAR-…` id) or a `PAR-…` id, and that parent has children. The DL row is the parent and keeps
-  its DL `defect_id`. All children of that parent go to `line_children`, also those the DL does not have.
+- **line parent**: the vendor id is a workbench child's `vendor_defect_id` (the DL carries one child's id, not the
+  `PAR-…` id) or a `PAR-…` id, and that parent has children. The DL row is the parent; all children of that parent
+  go to the child table, also those the DL does not have.
 - **point**: the vendor id is a workbench defect without children (`<vendor id>_<survey id>`).
 - **unmatched**: the vendor id is not in the workbench.
 
 Output under `<S3_ROOT>/dl_workbench_map/year=…/month=…/day=…/` and `…/dl_workbench_map/latest/`
-(Parquet and CSV, per `EXPORT_FORMATS`):
+(Parquet and CSV, per `EXPORT_FORMATS`). Columns with no source yet are left empty. DL text values are trimmed
+(leading / trailing spaces). `defect_type` = DL `defect_type_clean` when present, else DL `defect_type`; on a child,
+its own workbench `defectType` (else the parent's). The DL `defect_type` stays in `raw_payload` (points) and
+`dl_defect_type` (parents).
 
-| file | one row per | key columns |
+| file | one row per | filled |
 |---|---|---|
-| `line_parents` | DL line parent | DL columns, `workbench_parent_id`, `matched_via`, `child_count`, `children_in_dl`, `children_from_workbench_only`, `start/end_chainage_km`, `wb_parent_*` |
-| `line_children` | workbench child of a line parent | `parent_dl_defect_id`, `child_id`, `position`, `is_middle`, `child_vendor_defect_id`, `child_in_dl`, `is_dl_parent_row`, `survey_id`, `wb_*` (child `data`) |
-| `points` | DL point defect | DL columns, `workbench_defect_id`, `matched_via`, `start/end_chainage_km`, `wb_*` |
-| `unmatched` | DL row whose vendor id is not in the workbench | DL columns, `reason` |
-| `summary.json` | | counts by kind and source |
+| `master_point` | point | master point columns only. `defect_type`, `source_system`, `defect_id`, `defect_code`, `ro`, `piu`, `state`, lat/long, chainages (+ `_m`), dates, `atr_status`, `asset_name`, `defect_status` from the DL as is; `upc` = DL `ucc`; `defect_image` = workbench `imageUrl`; `raw_payload` = JSON `{"dl": <DL row>, "workbench": <defect id, matched_via, workbench data>}` |
+| `master_line_dl` | line parent | `upc` (DL `ucc`), `defect_type`, `source_system`, `record_level` = PARENT, `current_status` (DL `defect_status`); then extra columns: `workbench_parent_id`, `matched_via`, `child_count`, `children_in_dl`, `children_from_workbench_only`, DL values (`dl_defect_id`, `defect_code`, `vendor_defect_id`, chainages as in the DL, dates, …) and `wb_*` workbench parent values (`wb_start_chainage`, `wb_end_chainage`, `wb_*_chainage_m`, severity, side, …) |
+| `master_line_dl_child` | workbench child | `parent_id` = workbench parent id (= `workbench_parent_id` in `master_line_dl`), `child_id`, `upc` / `defect_type` / `source_system` of the parent, `record_level` = CHILD, `current_status` = workbench child status; extra: `parent_dl_defect_id`, `position`, `is_middle`, `child_vendor_defect_id`, `child_in_dl`, `is_dl_parent_row`, `survey_id`, `wb_*` child values |
+| `unmatched` | DL row not found | DL columns, `reason` |
+| `summary.json` | | counts |
 
-On the 03-12-2026 dump: 5,574 rows with a vendor id -> 2,039 line parents (1,736 DASHCAM) with 2,291 children
-(252 from the workbench only), 2,650 points (2,197 DASHCAM), 885 unmatched (883 DASHCAM).
+On the 03-12-2026 dump (DASHCAM): 4,816 rows with a vendor id -> 1,736 line parents with 1,910 children (174 from
+the workbench only), 2,197 points, 883 unmatched. With `MATCH_SOURCES=` blank: 5,574 rows -> 2,039 / 2,291 / 2,650 / 885.
 
-Still to do: shape the outputs to the DHMS target tables; rows without a vendor id (pass-through); the
-"Other" -> clean (defect type, asset name) map.
+Still to do: final child table schema; rows without a vendor id (pass-through); the "Other" -> clean
+(defect type, asset name) map.
 
 The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
 `data/defect_details_*.csv` and `data/public.workbench_defects.csv` / `public.workbench_defect_children.csv`.
-
