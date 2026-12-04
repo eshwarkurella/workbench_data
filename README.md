@@ -7,6 +7,7 @@ Small tools for the workbench Postgres databases.
 - `schema_dump.py`: the schema of each database written to `schema/<db>.md`.
 - `defect_breakup.py`: workbench defects split into parent and child, with each vendor defect id, saved to S3.
 - `dl_workbench_map.py`: the NHAI Datalake (DL) defect dump mapped to the workbench parent / child defects.
+- `dl_push.py`: pushes the mapped line parents / children into the DHMS Postgres tables.
 - `dl_analysis/`: the profiling scripts behind that mapping (counts only, no raw rows).
 
 ## Setup
@@ -139,3 +140,24 @@ Still to do: final child table schema; rows without a vendor id (pass-through); 
 
 The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
 `data/defect_details_*.csv` and `data/public.workbench_defects.csv` / `public.workbench_defect_children.csv`.
+
+## Push to DHMS Postgres (`dl_push.py`)
+
+Pushes `master_line_dl` and `child_line_dl` from `<S3_ROOT>/dl_workbench_map/latest/` (or `--from <folder>`) into
+`TARGET_DB_NAME` (`TARGET_DB_*` in `.env`). `master_point` is not pushed yet.
+
+```
+python dl_push.py                    # dry run: inserts inside a transaction, then rolls back
+python dl_push.py --apply            # write
+python dl_push.py --apply --replace  # parents already pushed (and their children) deleted and re-inserted
+```
+
+- Only parents whose UPC is in `master_upc_project` (`metadata.upc_project_id`), and their children.
+- Only the columns the target table has (read from the database); `id` is left to the database. The report lists
+  output columns the table lacks and table columns left empty; a NOT NULL column without a value stops the run.
+- Child -> parent: a numeric / uuid `child_line_dl.parent_id` gets the parent's database `id`; a text one gets the
+  workbench parent id.
+- Re-runs: parents already in the table (same `workbench_parent_id`, else `dl_defect_id`) are skipped with their
+  children, unless `--replace`. `--apply` refuses to run when the parent table has neither column.
+- Report: `reports/dl_push_<time>.json`.
+

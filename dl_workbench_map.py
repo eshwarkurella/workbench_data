@@ -199,12 +199,14 @@ def wb_columns(data_series):
 
 
 def chainage_m(s):
-    """'20 + 099' / '20+099' -> 20099 (metres); a plain number is taken as km."""
+    """'20 + 099' / '20+099' -> 20099 (metres). A plain number is km, or already metres when above 5000
+    (no road is 5000 km long; the workbench sometimes writes 1381211 for 1381+211)."""
     t = s.astype(object).where(s.notna(), None).map(lambda x: None if x is None else str(x).replace(" ", ""))
     num = lambda x: pd.to_numeric(x, errors="coerce").astype("float64")
     m = t.str.extract(r"^(\d+(?:\.\d+)?)\+(\d+(?:\.\d+)?)$")
     v = num(m[0]) * 1000 + num(m[1])
-    v = v.fillna(num(t) * 1000).round(3)
+    plain = num(t)
+    v = v.fillna(plain.where(plain > 5000, plain * 1000)).round(3)
     return v.astype("Int64") if (v.dropna() % 1 == 0).all() else v
 
 
@@ -319,11 +321,13 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["workbench_parent_id"] = par["workbench_parent_id"]
     P["matched_via"] = par["matched_via"]
     P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
+    # upc_project_id: master_upc_project id of the UPC (empty = UPC not in the master; dl_push.py skips those)
     P["metadata"] = [json.dumps({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
-                                 "workbench": parse_json(wd_data.get(w))}, ensure_ascii=False, default=str)
-                     for t, c, a, da, w in zip(par["defect_type"], par["defect_type_clean"],
-                                               field(par["_t"], "asset_type"), par["asset_name"],
-                                               par["workbench_parent_id"])]
+                                 "upc_project_id": u, "workbench": parse_json(wd_data.get(w))},
+                                ensure_ascii=False, default=str)
+                     for t, c, a, da, u, w in zip(par["defect_type"], par["defect_type_clean"],
+                                                  field(par["_t"], "asset_type"), par["asset_name"],
+                                                  field(par["_u"], "id"), par["workbench_parent_id"])]
     for c in PARENT_DL_EXTRA:
         P[c] = par[c] if c in par else None
     P = P.rename(columns={"defect_id": "dl_defect_id"})
@@ -348,11 +352,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     ct = ch["parent_id"].map(pinfo["_t"])
     C["defect_type_id"] = field(ct, "id")
     C["asset_type_id"] = field(ct, "id")
-    C["metadata"] = [json.dumps({"defect_type": t, "wb_defect_type": w, "asset_name": a,
+    C["metadata"] = [json.dumps({"defect_type": t, "wb_defect_type": w, "asset_name": a, "upc_project_id": u,
                                  "workbench": {"created_by": cb, "created_at": ca, **parse_json(d)}},
                                 ensure_ascii=False, default=str)
-                     for t, w, a, cb, ca, d in zip(ctype, own, field(ct, "asset_type"),
-                                                   ch.get("created_by"), ch.get("created_at"), ch["data"])]
+                     for t, w, a, u, cb, ca, d in zip(ctype, own, field(ct, "asset_type"), field(pu, "id"),
+                                                      ch.get("created_by"), ch.get("created_at"), ch["data"])]
     C["current_status"] = wbc.get("wb_status")
     C["parent_dl_defect_id"] = ch["parent_id"].map(pinfo["defect_id"])
     C["position"] = ch["position"]
