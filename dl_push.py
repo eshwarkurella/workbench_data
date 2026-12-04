@@ -57,12 +57,12 @@ def connect():
 
 
 def table_columns(cur, schema, table):
-    """{column: (data_type, required)}; required = NOT NULL without a default."""
-    cur.execute("""SELECT column_name, data_type, is_nullable = 'NO' AND column_default IS NULL
-                          AND is_identity = 'NO'
+    """{column: {type, not_null, default, required}}; required = NOT NULL without a default."""
+    cur.execute("""SELECT column_name, data_type, is_nullable = 'NO', column_default, is_identity = 'YES'
                    FROM information_schema.columns WHERE table_schema = %s AND table_name = %s
                    ORDER BY ordinal_position""", (schema, table))
-    cols = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+    cols = {r[0]: {"type": r[1], "not_null": r[2], "default": r[3], "required": r[2] and r[3] is None and not r[4]}
+            for r in cur.fetchall()}
     if not cols:
         sys.exit(f"Table {schema}.{table} not found in the target database.")
     return cols
@@ -77,6 +77,35 @@ def clean(v):
 
 def rows_for(df, cols):
     return [tuple(clean(v) for v in r) for r in df[cols].itertuples(index=False, name=None)]
+
+
+def usable(df, table_cols):
+    """Output columns the table has, minus id and minus columns empty in every row (the DB default applies)."""
+    return [c for c in df.columns if c in table_cols and c != "id" and df[c].map(clean).notna().any()]
+
+
+def template(cols, table_cols):
+    """VALUES row template: a NOT NULL column with a default gets the default when our value is empty."""
+    parts = []
+    for c in cols:
+        d = table_cols[c]
+        parts.append(f"COALESCE(%s, {d['default'].replace('%', '%%')})" if d["not_null"] and d["default"] else "%s")
+    return "(" + ", ".join(parts) + ")"
+
+
+def required_problems(table, df, cols, table_cols):
+    """NOT NULL columns without a default that we leave empty (whole column or some rows)."""
+    out = []
+    for c, d in table_cols.items():
+        if not d["required"] or c == "id":
+            continue
+        if c not in cols:
+            out.append(f"{table}.{c} (no value)")
+        else:
+            n = int(df[c].map(clean).isna().sum())
+            if n:
+                out.append(f"{table}.{c} (empty in {n} rows)")
+    return out
 
 
 def main():
@@ -110,19 +139,18 @@ def main():
               "parents_skipped_upc_not_in_master": P_skip_upc, "children_skipped_upc_not_in_master": C_skip_upc}
     try:
         pcols, ccols = table_columns(cur, schema, pt), table_columns(cur, schema, ct)
-        p_use = [c for c in P.columns if c in pcols and c != "id"]
-        c_use = [c for c in C.columns if c in ccols and c != "id"]
+        p_use, c_use = usable(P, pcols), usable(C, ccols)
         report[pt] = {"columns_written": p_use, "output_columns_not_in_table": [c for c in P.columns if c not in pcols],
                       "table_columns_left_empty": [c for c in pcols if c not in p_use and c != "id"]}
         report[ct] = {"columns_written": c_use, "output_columns_not_in_table": [c for c in C.columns if c not in ccols],
                       "table_columns_left_empty": [c for c in ccols if c not in c_use and c != "id"]}
-        missing_required = [f"{t}.{c}" for t, cols, use in ((pt, pcols, p_use), (ct, ccols, c_use))
-                            for c, (_, req) in cols.items() if req and c not in use and c != "id"]
-        if missing_required:
-            raise RuntimeError(f"required (NOT NULL, no default) columns we have no value for: {missing_required}")
+        child_link_numeric = ccols.get("parent_id", {"type": "text"})["type"] in NUMERIC
+        problems = required_problems(pt, P, p_use, pcols) + \
+            [x for x in required_problems(ct, C, c_use, ccols) if not (child_link_numeric and ".parent_id " in x)]
+        if problems:
+            raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
 
         key = next((k for k in PARENT_KEYS if k in pcols), None)
-        child_link_numeric = ccols.get("parent_id", ("text",))[0] in NUMERIC
         report["parent_key_column"] = key
         report["child_parent_id"] = "parent database id" if child_link_numeric else "workbench parent id"
         if key is None and a.apply:
@@ -153,7 +181,8 @@ def main():
         # parents (RETURNING id, in insert order)
         ins = sql.SQL("INSERT INTO {s}.{t} ({c}) VALUES %s RETURNING id").format(
             s=sql.Identifier(schema), t=sql.Identifier(pt), c=sql.SQL(", ").join(map(sql.Identifier, p_use)))
-        ids = execute_values(cur, ins, rows_for(P, p_use), page_size=max(len(P), 1), fetch=True) if len(P) else []
+        ids = execute_values(cur, ins, rows_for(P, p_use), template=template(p_use, pcols),
+                             page_size=max(len(P), 1), fetch=True) if len(P) else []
         report["parents_inserted"] = len(ids)
         db_id = dict(zip(P["workbench_parent_id"], (r[0] for r in ids)))
 
@@ -163,7 +192,7 @@ def main():
         ins = sql.SQL("INSERT INTO {s}.{t} ({c}) VALUES %s").format(
             s=sql.Identifier(schema), t=sql.Identifier(ct), c=sql.SQL(", ").join(map(sql.Identifier, c_use)))
         if len(C):
-            execute_values(cur, ins, rows_for(C, c_use), page_size=1000)
+            execute_values(cur, ins, rows_for(C, c_use), template=template(c_use, ccols), page_size=1000)
         report["children_inserted"] = int(len(C))
 
         if a.apply:
