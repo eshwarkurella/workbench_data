@@ -115,11 +115,15 @@ Output under `<S3_ROOT>/dl_workbench_map/year=…/month=…/day=…/` and `…/d
 its own workbench `defectType` (else the parent's). The DL `defect_type` stays in `raw_payload` (points) and
 `dl_defect_type` (parents).
 
+Table schema: `sql/dl_workbench_map_tables.sql` (columns in the same order as the output files). Defect type and
+asset name are not columns: `defect_type_id` / `asset_type_id` are left empty (filled later from the DB); the text
+values are in `raw_payload` / `metadata`.
+
 | file | one row per | filled |
 |---|---|---|
-| `master_point` | point | master point columns only. `defect_type`, `source_system`, `defect_id`, `defect_code`, `ro`, `piu`, `state`, lat/long, chainages (+ `_m`), dates, `atr_status`, `asset_name`, `defect_status` from the DL as is; `upc` = DL `ucc`; `defect_image` = workbench `imageUrl`; `raw_payload` = JSON `{"dl": <DL row>, "workbench": <defect id, matched_via, workbench data>}` |
-| `master_line_dl` | line parent | `upc` (DL `ucc`), `defect_type`, `source_system`, `record_level` = PARENT, `current_status` (DL `defect_status`); then extra columns: `workbench_parent_id`, `matched_via`, `child_count`, `children_in_dl`, `children_from_workbench_only`, DL values (`dl_defect_id`, `defect_code`, `vendor_defect_id`, chainages as in the DL, dates, …) and `wb_*` workbench parent values (`wb_start_chainage`, `wb_end_chainage`, `wb_*_chainage_m`, severity, side, …) |
-| `master_line_dl_child` | workbench child | `parent_id` = workbench parent id (= `workbench_parent_id` in `master_line_dl`), `child_id`, `upc` / `defect_type` / `source_system` of the parent, `record_level` = CHILD, `current_status` = workbench child status; extra: `parent_dl_defect_id`, `position`, `is_middle`, `child_vendor_defect_id`, `child_in_dl`, `is_dl_parent_row`, `survey_id`, `wb_*` child values |
+| `master_point` | point | DL values as is (`upc` = DL `ucc`, chainages + `_m`), `defect_image` = workbench `imageUrl`; `raw_payload` = `{"defect_type", "asset_name", "dl": {DL row}, "workbench": {…}}` |
+| `master_line_dl` | line parent | `upc`, `source_system`, `record_level` = PARENT, `current_status`; `workbench_parent_id`, `matched_via`, `child_count`, DL values (`dl_defect_id`, chainages, dates, …), `wb_` chainages / lat-lon / severity / image; `metadata` = `{"defect_type", "dl_defect_type", "defect_type_clean", "asset_name", "workbench": {…}}` |
+| `child_line_dl` | workbench child | `parent_id` = `master_line_dl.workbench_parent_id`, `child_id`, `record_level` = CHILD, `current_status` = workbench status; `parent_dl_defect_id`, `position`, `is_middle`, `is_dl_parent_row`, `wb_` chainages / lat-lon / severity / image; `metadata` = `{"defect_type", "wb_defect_type", "asset_name", "workbench": {…}}` |
 | `unmatched` | DL row not found | DL columns, `reason` |
 | `summary.json` | | counts |
 
