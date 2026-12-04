@@ -1,11 +1,12 @@
-"""Sync the DL line parents and children (output of dl_workbench_map.py) into the DHMS Postgres tables.
+"""Sync the DL line parents, children and points (output of dl_workbench_map.py) into the DHMS Postgres tables.
 
 Each run compares today's output with the rows already in the database (no need for yesterday's file):
     new        (key not in the table)              -> inserted
     changed    (key in the table, status differs)  -> current_status updated (+ updated_at); a row marked
                                                       deleted that is back in the dump is un-deleted
     gone       (in the table, not in today's dump) -> marked deleted: is_deleted = true, deleted_at = now()
-Keys: master_line_dl.workbench_parent_id, child_line_dl.child_id. A gone parent's children are marked too.
+Keys: master_line_dl.workbench_parent_id, child_line_dl.child_id, master_point.defect_id (DL defect id).
+A gone parent's children are marked too. Points: status, atr_status, defect_closed_date, atr_image are compared.
 
 DRY RUN by default: everything runs inside one transaction, which is rolled back. --apply commits.
 
@@ -21,11 +22,14 @@ DRY RUN by default: everything runs inside one transaction, which is rolled back
     workbench parent id (PAR-...).
   * Safety: when more than MAX_DELETE_SHARE (default 0.2) of the active rows would be marked deleted
     (e.g. a broken or partial dump), the run stops unless --allow-mass-delete.
-  * master_point is not pushed yet.
+  * master_point also holds other sources: only rows whose source_system is one of ours (the sources in
+    today's output, e.g. DASHCAM) are compared, updated or marked deleted. Points need upc_id (UPC in the
+    master) to be inserted. --no-points skips master_point.
+  * Lines and children are written with is_breached = true (set by dl_workbench_map.py).
 
 Settings (.env): TARGET_DB_NAME (required), TARGET_DB_HOST / _PORT / _USER / _PASSWORD (default: DB_*),
 TARGET_DB_SCHEMA (public), TARGET_PARENT_TABLE (master_line_dl), TARGET_CHILD_TABLE (child_line_dl),
-MAX_DELETE_SHARE (0.2). A report is written to reports/dl_push_<time>.json.
+TARGET_POINT_TABLE (master_point), MAX_DELETE_SHARE (0.2). A report is written to reports/dl_push_<time>.json.
 """
 
 import argparse
@@ -125,25 +129,34 @@ def insert(cur, schema, t, df, cols, tcols, returning=False):
                           page_size=max(len(df), 1) if returning else 1000, fetch=returning) or []
 
 
-def set_status(cur, schema, t, key, pairs, tcols):
-    """pairs [(key, status)] -> current_status = status, un-deleted, updated_at = now()."""
-    if not pairs:
+def update_rows(cur, schema, t, key, cols, rows, tcols, scope=None):
+    """rows [(key, value per col)] -> those columns set, un-deleted, updated_at = now().
+    scope (column, values): only rows whose column is one of the values (e.g. our source_system)."""
+    if not rows:
         return 0
-    sets = ["current_status = v.status"] + [s for c, s in (("is_deleted", "is_deleted = false"),
-                                                           ("deleted_at", "deleted_at = NULL"),
-                                                           ("updated_at", "updated_at = now()")) if c in tcols]
-    stmt = sql.SQL("UPDATE {} AS t SET " + ", ".join(sets) + " FROM (VALUES %s) AS v(k, status) WHERE t.{} = v.k"
-                   ).format(tbl(schema, t), sql.Identifier(key))
-    execute_values(cur, stmt, pairs, page_size=1000)
-    return len(pairs)
+    sets = [sql.SQL("{} = v.{}").format(sql.Identifier(c), sql.Identifier(c)) for c in cols] + \
+        [sql.SQL(x) for c, x in (("is_deleted", "is_deleted = false"), ("deleted_at", "deleted_at = NULL"),
+                                 ("updated_at", "updated_at = now()")) if c in tcols]
+    where = sql.SQL("t.{} = v.k").format(sql.Identifier(key))
+    if scope:
+        where += sql.SQL(" AND t.{} = ANY({})").format(sql.Identifier(scope[0]), sql.Literal(list(scope[1])))
+    stmt = sql.SQL("UPDATE {} AS t SET {} FROM (VALUES %s) AS v({}) WHERE {}").format(
+        tbl(schema, t), sql.SQL(", ").join(sets), sql.SQL(", ").join(map(sql.Identifier, ["k"] + cols)), where)
+    execute_values(cur, stmt, rows, page_size=1000)
+    return len(rows)
 
 
-def mark_deleted(cur, schema, t, key, keys, tcols):
+def mark_deleted(cur, schema, t, key, keys, tcols, scope=None):
     if not keys:
         return 0
     sets = ["is_deleted = true", "deleted_at = now()"] + (["updated_at = now()"] if "updated_at" in tcols else [])
-    cur.execute(sql.SQL("UPDATE {} SET " + ", ".join(sets) + " WHERE {} = ANY(%s) AND is_deleted IS NOT TRUE").format(
-        tbl(schema, t), sql.Identifier(key)), (list(keys),))
+    q = sql.SQL("UPDATE {} SET " + ", ".join(sets) + " WHERE {} = ANY(%s) AND is_deleted IS NOT TRUE").format(
+        tbl(schema, t), sql.Identifier(key))
+    args = [list(keys)]
+    if scope:
+        q += sql.SQL(" AND {} = ANY(%s)").format(sql.Identifier(scope[0]))
+        args.append(list(scope[1]))
+    cur.execute(q, args)
     return cur.rowcount
 
 
@@ -151,11 +164,59 @@ def same(a, b):
     return (clean(a) or "").strip().lower() == (clean(b) or "").strip().lower()
 
 
+def too_many(t, gone, active, max_share):
+    return [f"{t}: {gone:,} of {active:,} active"] if active and gone > max(50, max_share * active) else []
+
+
+TEXT = {"text", "character varying", "character"}
+POINT_UPDATE = ["defect_status", "atr_status", "defect_closed_date", "atr_image"]
+
+
+def sync_points(cur, schema, t, M_all, max_share):
+    """master_point holds other sources too: only rows whose source_system is one of ours (the sources in today's
+    output, e.g. DASHCAM) are compared, updated or marked deleted. Key: defect_id (the DL defect id).
+    Returns (mass-delete problems, apply()) so the safety check runs before anything is written."""
+    cols = table_columns(cur, schema, t)
+    need = [f"{t}.{c}" for c in ("defect_id", "source_system", "is_deleted", "deleted_at") if c not in cols]
+    if need:
+        raise RuntimeError(f"the point sync needs these columns: {need}")
+    sources = sorted(set(M_all["source_system"].dropna()))
+    M = M_all[M_all["upc_id"].map(clean).notna() & M_all["defect_id"].map(clean).notna()].drop_duplicates("defect_id")
+    use = usable(M, cols)
+    problems = required_problems(t, M, use, cols)
+    if problems:
+        raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
+    upd = [c for c in POINT_UPDATE if c in use and cols[c]["type"] in TEXT]
+    cur.execute(sql.SQL("SELECT defect_id, is_deleted{} FROM {} WHERE defect_id IS NOT NULL AND source_system = ANY(%s)"
+                        ).format(sql.SQL("").join(sql.SQL(", {}").format(sql.Identifier(c)) for c in upd),
+                                 tbl(schema, t)), (sources,))
+    db = {r[0]: {"deleted": bool(r[1]), "vals": r[2:]} for r in cur.fetchall()}
+    today = set(M_all["defect_id"].dropna())
+    gone = [k for k, v in db.items() if not v["deleted"] and k not in today]
+    new = M[~M["defect_id"].isin(db.keys())]
+    chg = [tuple([k] + [clean(x) for x in vals]) for k, *vals in M[["defect_id"] + upd].itertuples(index=False)
+           if k in db and (db[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db[k]["vals"])))]
+    mass = too_many(t, len(gone), sum(not v["deleted"] for v in db.values()), max_share)
+
+    def apply():
+        insert(cur, schema, t, new, use, cols)
+        scope = ("source_system", sources)
+        return {"points_in_file": len(M_all), "points_skipped_upc_not_in_master": len(M_all) - len(M),
+                "point_sources": sources, "points_in_table_before": len(db), "points_inserted": len(new),
+                "points_updated": update_rows(cur, schema, t, "defect_id", upd, chg, cols, scope),
+                "points_updated_columns": upd,
+                "points_marked_deleted": mark_deleted(cur, schema, t, "defect_id", gone, cols, scope),
+                t: {"columns_written": use, "output_columns_not_in_table": [c for c in M.columns if c not in cols],
+                    "table_columns_left_empty": [c for c in cols if c not in use and c != "id"]}}
+    return mass, apply
+
+
 def main():
     ap = argparse.ArgumentParser(description="Sync DL line parents / children into DHMS Postgres")
     ap.add_argument("--from", dest="src", help="Folder with master_line_dl / child_line_dl "
                                                 "(default: <S3_ROOT>/dl_workbench_map/latest)")
     ap.add_argument("--apply", action="store_true", help="Commit (default: dry run, rolled back)")
+    ap.add_argument("--no-points", action="store_true", help="Skip master_point")
     ap.add_argument("--allow-mass-delete", action="store_true",
                     help="Mark rows deleted even when more than MAX_DELETE_SHARE of the active rows would go")
     a = ap.parse_args()
@@ -165,6 +226,7 @@ def main():
         sys.exit("Set S3_ROOT in .env or pass --from <folder>.")
     schema = env("TARGET_DB_SCHEMA", default="public")
     pt, ct = env("TARGET_PARENT_TABLE", default="master_line_dl"), env("TARGET_CHILD_TABLE", default="child_line_dl")
+    mt = env("TARGET_POINT_TABLE", default="master_point")
     max_share = float(env("MAX_DELETE_SHARE", default="0.2"))
 
     P_all = read_workbench_table(src, "master_line_dl")
@@ -225,22 +287,29 @@ def main():
         chg_c = [(k, s) for k, s in zip(C["child_id"], C["current_status"])
                  if k in db_c and (db_c[k]["deleted"] or not same(s, db_c[k]["status"]))]
 
+        # ── points (master_point also holds other sources: only our source_system rows are touched) ──
+        mass, point_apply = [], None
+        if not a.no_points:
+            mass, point_apply = sync_points(cur, schema, mt, read_workbench_table(src, "master_point"), max_share)
+
         # safety: a broken / partial dump must not mark half the table deleted
-        too_many = [f"{t}: {g:,} of {n:,} active" for t, g, n in ((pt, len(gone_p), active), (ct, len(gone_c), c_active))
-                    if n and g > max(50, max_share * n)]
-        if too_many and not a.allow_mass_delete:
-            raise RuntimeError(f"would mark more than {max_share:.0%} deleted ({'; '.join(too_many)}). "
+        mass = too_many(pt, len(gone_p), active, max_share) + too_many(ct, len(gone_c), c_active, max_share) + mass
+        if mass and not a.allow_mass_delete:
+            raise RuntimeError(f"would mark more than {max_share:.0%} deleted ({'; '.join(mass)}). "
                                "Check the dump; rerun with --allow-mass-delete if it is right.")
 
         insert(cur, schema, ct, new_c, c_use, ccols)
         report.update({
             "parents_in_table_before": len(db_p), "parents_inserted": len(new_p),
-            "parents_status_updated": set_status(cur, schema, pt, "workbench_parent_id", chg_p, pcols),
+            "parents_status_updated": update_rows(cur, schema, pt, "workbench_parent_id", ["current_status"], chg_p,
+                                                  pcols),
             "parents_marked_deleted": mark_deleted(cur, schema, pt, "workbench_parent_id", gone_p, pcols),
             "children_in_table_before": len(db_c), "children_inserted": len(new_c),
-            "children_status_updated": set_status(cur, schema, ct, "child_id", chg_c, ccols),
+            "children_status_updated": update_rows(cur, schema, ct, "child_id", ["current_status"], chg_c, ccols),
             "children_marked_deleted": mark_deleted(cur, schema, ct, "child_id", gone_c, ccols),
         })
+        if point_apply:
+            report.update(point_apply())
 
         if a.apply:
             conn.commit()
@@ -261,9 +330,10 @@ def main():
     show = ["mode", "database", "parents_skipped_upc_not_in_master", "children_skipped_upc_not_in_master",
             "child_parent_id", "parents_in_table_before", "parents_inserted", "parents_status_updated",
             "parents_marked_deleted", "children_in_table_before", "children_inserted", "children_status_updated",
-            "children_marked_deleted", "result"]
+            "children_marked_deleted", "points_skipped_upc_not_in_master", "point_sources", "points_in_table_before",
+            "points_inserted", "points_updated", "points_marked_deleted", "result"]
     print(json.dumps({k: report[k] for k in show if k in report}, indent=2, default=str))
-    for t in (pt, ct):
+    for t in (pt, ct, mt):
         if t in report and report[t]["output_columns_not_in_table"]:
             print(f"  {t}: output columns not in the table (not written): {report[t]['output_columns_not_in_table']}")
     print(f"  report: {path}")

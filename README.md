@@ -143,16 +143,20 @@ The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them
 
 ## Push to DHMS Postgres (`dl_push.py`) - daily sync
 
-Syncs `master_line_dl` and `child_line_dl` from `<S3_ROOT>/dl_workbench_map/latest/` (or `--from <folder>`) into
-`TARGET_DB_NAME` (`TARGET_DB_*` in `.env`), comparing with the rows already in the database. `master_point` is not
-pushed yet.
+Syncs `master_line_dl`, `child_line_dl` and `master_point` from `<S3_ROOT>/dl_workbench_map/latest/` (or `--from <folder>`) into
+`TARGET_DB_NAME` (`TARGET_DB_*` in `.env`), comparing with the rows already in the database.
 
 ```
 python dl_push.py                    # dry run: everything inside a transaction, then rolled back
 python dl_push.py --apply            # write
+python dl_push.py --apply --no-points  # lines and children only
 ```
 
-- Keys: `master_line_dl.workbench_parent_id`, `child_line_dl.child_id`.
+- Keys: `master_line_dl.workbench_parent_id`, `child_line_dl.child_id`, `master_point.defect_id` (DL defect id).
+- `master_point` also holds other sources: only rows whose `source_system` is one of ours (the sources in today's
+  output, e.g. DASHCAM) are compared, updated or marked deleted. For points `defect_status`, `atr_status`,
+  `defect_closed_date` and `atr_image` are compared and updated.
+- Lines and children are inserted with `is_breached = true`.
 - New (not in the table) -> inserted. Only parents whose UPC is in `master_upc_project`, and their children.
 - In the table, `current_status` changed -> status updated (`updated_at = now()`). A row marked deleted that is back
   in the dump is un-deleted.

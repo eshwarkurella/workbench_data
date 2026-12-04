@@ -35,7 +35,9 @@ CREATE TABLE master_point (
     defect_status       text,
     ro_id               bigint,
     asset_type_id       bigint,  -- filled later from the DB
-    survey_vendor_id    bigint
+    survey_vendor_id    bigint,
+    is_deleted          boolean DEFAULT false,
+    deleted_at          timestamptz
 );
 
 -- master_line_dl: line parent, one row per DL line defect

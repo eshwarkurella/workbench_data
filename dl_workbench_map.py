@@ -318,6 +318,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["source_system"] = par["source"]
     P["record_level"] = "PARENT"
     P["current_status"] = par["defect_status"]
+    P["is_breached"] = "true"  # DL defects are pushed as breached
     P["workbench_parent_id"] = par["workbench_parent_id"]
     P["matched_via"] = par["matched_via"]
     P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
@@ -358,6 +359,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
                      for t, w, a, u, cb, ca, d in zip(ctype, own, field(ct, "asset_type"), field(pu, "id"),
                                                       ch.get("created_by"), ch.get("created_at"), ch["data"])]
     C["current_status"] = wbc.get("wb_status")
+    C["is_breached"] = "true"
     C["parent_dl_defect_id"] = ch["parent_id"].map(pinfo["defect_id"])
     C["position"] = ch["position"]
     C["is_middle"] = ch["is_middle"]
