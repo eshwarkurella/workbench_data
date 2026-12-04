@@ -10,7 +10,8 @@ A gone parent's children are marked too. Points: status, atr_status, defect_clos
 
 DRY RUN by default: everything runs inside one transaction, which is rolled back. --apply commits.
 
-    python dl_push.py                    # dry run, input = <S3_ROOT>/dl_workbench_map/latest/
+    python dl_push.py                    # dry run, input = <S3_ROOT>/dl_workbench_map/<env>/latest/
+    python dl_push.py --env staging      # another environment for this run (default: the one true in .env)
     python dl_push.py --apply            # write
     python dl_push.py --from out/dl_workbench_map/latest   # input from a local folder
 
@@ -27,8 +28,8 @@ DRY RUN by default: everything runs inside one transaction, which is rolled back
     master) to be inserted. --no-points skips master_point.
   * Lines and children are written with is_breached = true (set by dl_workbench_map.py).
 
-Settings (.env): TARGET_DB_NAME (required), TARGET_DB_HOST / _PORT / _USER / _PASSWORD (default: DB_*),
-TARGET_DB_SCHEMA (public), TARGET_PARENT_TABLE (master_line_dl), TARGET_CHILD_TABLE (child_line_dl),
+Settings (.env): the environment set to true (UAT / STAGING / DIC_STAGING / DIC_PROD) and its database
+<ENV>_DB_HOST / _PORT / _NAME / _USER / _PASSWORD (e.g. UAT_DB_NAME), TARGET_DB_SCHEMA (public), TARGET_PARENT_TABLE (master_line_dl), TARGET_CHILD_TABLE (child_line_dl),
 TARGET_POINT_TABLE (master_point), MAX_DELETE_SHARE (0.2). A report is written to reports/dl_push_<time>.json.
 """
 
@@ -43,7 +44,7 @@ from dotenv import load_dotenv
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
-from dl_workbench_map import OUT_DIR, read_workbench_table
+from dl_workbench_map import ENVS, OUT_DIR, active_env, read_workbench_table
 
 load_dotenv()
 
@@ -55,13 +56,14 @@ def env(name, fallback=None, default=""):
     return v or (os.getenv(fallback, "").strip() if fallback else "") or default
 
 
-def connect():
-    db = env("TARGET_DB_NAME")
-    if not db:
-        sys.exit("Set TARGET_DB_NAME in .env (the DHMS database to push into).")
-    return psycopg2.connect(host=env("TARGET_DB_HOST", "DB_HOST"), port=env("TARGET_DB_PORT", "DB_PORT", "5432"),
-                            user=env("TARGET_DB_USER", "DB_USER"), password=env("TARGET_DB_PASSWORD", "DB_PASSWORD"),
-                            dbname=db), db
+def connect(envname):
+    """The environment's database: <ENV>_DB_HOST / _PORT / _NAME / _USER / _PASSWORD, e.g. UAT_DB_NAME."""
+    p = envname.upper() + "_DB_"
+    missing = [p + k for k in ("HOST", "NAME", "USER") if not env(p + k)]
+    if missing:
+        sys.exit(f"Set {missing} in .env for the {envname} environment.")
+    return psycopg2.connect(host=env(p + "HOST"), port=env(p + "PORT", default="5432"), user=env(p + "USER"),
+                            password=env(p + "PASSWORD"), dbname=env(p + "NAME")), env(p + "NAME")
 
 
 def table_columns(cur, schema, table):
@@ -216,12 +218,14 @@ def main():
     ap.add_argument("--from", dest="src", help="Folder with master_line_dl / child_line_dl "
                                                 "(default: <S3_ROOT>/dl_workbench_map/latest)")
     ap.add_argument("--apply", action="store_true", help="Commit (default: dry run, rolled back)")
+    ap.add_argument("--env", help=f"One of {ENVS} (default: the one set to true in .env)")
     ap.add_argument("--no-points", action="store_true", help="Skip master_point")
     ap.add_argument("--allow-mass-delete", action="store_true",
                     help="Mark rows deleted even when more than MAX_DELETE_SHARE of the active rows would go")
     a = ap.parse_args()
 
-    src = a.src or (env("S3_ROOT").rstrip("/") + f"/{OUT_DIR}/latest" if env("S3_ROOT") else "")
+    envname = active_env(a.env)
+    src = a.src or (env("S3_ROOT").rstrip("/") + f"/{OUT_DIR}/{envname}/latest" if env("S3_ROOT") else "")
     if not src:
         sys.exit("Set S3_ROOT in .env or pass --from <folder>.")
     schema = env("TARGET_DB_SCHEMA", default="public")
@@ -238,9 +242,10 @@ def main():
     P = P_all[upc_id.notna()].copy()
     C = C_all[C_all["parent_id"].isin(P["workbench_parent_id"])].copy()
 
-    conn, db = connect()
+    conn, db = connect(envname)
     cur = conn.cursor()
     report = {"run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "mode": "apply" if a.apply else "dry run",
+              "environment": envname,
               "input": src, "database": db, "schema": schema,
               "parents_in_file": len(P_all), "parents_skipped_upc_not_in_master": int(upc_id.isna().sum()),
               "children_in_file": len(C_all), "children_skipped_upc_not_in_master": len(C_all) - len(C)}
@@ -327,7 +332,7 @@ def main():
     path = os.path.join("reports", f"dl_push_{datetime.now():%Y%m%d_%H%M%S}.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, default=str)
-    show = ["mode", "database", "parents_skipped_upc_not_in_master", "children_skipped_upc_not_in_master",
+    show = ["mode", "environment", "database", "parents_skipped_upc_not_in_master", "children_skipped_upc_not_in_master",
             "child_parent_id", "parents_in_table_before", "parents_inserted", "parents_status_updated",
             "parents_marked_deleted", "children_in_table_before", "children_inserted", "children_status_updated",
             "children_marked_deleted", "points_skipped_upc_not_in_master", "point_sources", "points_in_table_before",

@@ -15,7 +15,8 @@ trimming, uppercasing and removing a trailing _<survey id>:
     point        the vendor id is a workbench defect without children.
     unmatched    the vendor id is not in the workbench.
 
-Output, under S3_ROOT (or --local folder), in <root>/dl_workbench_map/year=…/month=…/day=…/ and …/latest/
+Output, under S3_ROOT (or --local folder), in <root>/dl_workbench_map/<env>/year=…/month=…/day=…/ and …/<env>/latest/
+(<env>: the one set to true in .env - UAT / STAGING / DIC_STAGING / DIC_PROD - or --env)
 (.parquet / .csv per EXPORT_FORMATS):
     master_point          master point table columns; DL row + workbench data in raw_payload (JSON)
     master_line_dl        master_line_dl columns + extra columns (DL and wb_* workbench values)
@@ -48,6 +49,19 @@ from export_to_s3 import FORMATS, make_target, write_files
 load_dotenv()
 
 OUT_DIR = "dl_workbench_map"
+ENVS = ["uat", "staging", "dic_staging", "dic_prod"]  # .env: UAT=true / STAGING=true / DIC_STAGING=true / DIC_PROD=true
+
+
+def active_env(cli=None):
+    """The DHMS environment to work on: --env, else the one set to true in .env (exactly one)."""
+    if cli:
+        if cli.lower() not in ENVS:
+            sys.exit(f"--env must be one of {ENVS}")
+        return cli.lower()
+    on = [e for e in ENVS if os.getenv(e.upper(), "").strip().lower() in ("true", "1", "yes", "y")]
+    if len(on) != 1:
+        sys.exit(f"Set exactly one of {[e.upper() for e in ENVS]} to true in .env (or pass --env). Now true: {on}")
+    return on[0]
 DATA_EXT = (".csv", ".parquet", ".xlsx", ".xls")
 SURVEY_ID = os.getenv("SURVEY_ID_REGEX") or r"N/[0-9]{5}/[0-9]{5}/[A-Z]{2}_[0-9]{3}_[0-9]{6}"
 SUFFIX_RE = re.compile(rf"_{SURVEY_ID}$")
@@ -452,7 +466,10 @@ def main():
                                       "(default: MASTER_PATH in .env)")
     ap.add_argument("--date", help="Output folder date YYYY-MM-DD (default: today, UTC)")
     ap.add_argument("--local", help="Write into this local folder instead of S3_ROOT (for testing)")
+    ap.add_argument("--env", help=f"One of {ENVS} (default: the one set to true in .env)")
     a = ap.parse_args()
+    envname = active_env(a.env)
+    print(f"  environment: {envname}")
 
     dl_path = a.dl or os.getenv("DL_DUMP_PATH", "").strip()
     wb_path = a.workbench or os.getenv("WORKBENCH_PATH", "").strip()
@@ -464,8 +481,8 @@ def main():
 
     target = make_target(a.local)
     d = datetime.fromisoformat(a.date).date() if a.date else datetime.now(timezone.utc).date()
-    day_parts = (OUT_DIR, f"year={d.year}", f"month={d.month:02d}", f"day={d.day:02d}")
-    latest = (OUT_DIR, "latest")
+    day_parts = (OUT_DIR, envname, f"year={d.year}", f"month={d.month:02d}", f"day={d.day:02d}")
+    latest = (OUT_DIR, envname, "latest")
 
     dl_file = resolve_latest(dl_path)
     dl = read_any(dl_file)
@@ -476,7 +493,7 @@ def main():
     if vid_col not in dl.columns:
         sys.exit(f"Column {vid_col!r} not in the DL dump (set DL_VENDOR_ID_COLUMN). Columns: {list(dl.columns)}")
 
-    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip()
+    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip().replace("{env}", envname)
     mdt = mup = None
     if masters:
         sep = "/" if masters.startswith("s3://") else os.sep
@@ -486,7 +503,8 @@ def main():
         print("  MASTER_PATH not set: defect type and UPC ids left empty")
 
     outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup)
-    summary = {"dl_file": dl_file, "workbench_path": wb_path, **summary}
+    summary = {"environment": envname, "dl_file": dl_file, "workbench_path": wb_path, "master_path": masters,
+               **summary}
 
     with tempfile.TemporaryDirectory() as tmp:
         for name, df in outputs.items():

@@ -110,7 +110,7 @@ Mapped: DL rows of `MATCH_SOURCES` (default `DASHCAM`; blank = every source) wit
 - **point**: the vendor id is a workbench defect without children (`<vendor id>_<survey id>`).
 - **unmatched**: the vendor id is not in the workbench.
 
-Output under `<S3_ROOT>/dl_workbench_map/year=…/month=…/day=…/` and `…/dl_workbench_map/latest/`
+Output under `<S3_ROOT>/dl_workbench_map/<env>/year=…/month=…/day=…/` and `…/dl_workbench_map/<env>/latest/`
 (Parquet and CSV, per `EXPORT_FORMATS`). Columns with no source yet are left empty. DL text values are trimmed
 (leading / trailing spaces). `defect_type` = DL `defect_type_clean` when present, else DL `defect_type`; on a child,
 its own workbench `defectType` (else the parent's). The DL `defect_type` stays in `raw_payload` (points) and
@@ -141,10 +141,17 @@ Still to do: final child table schema; rows without a vendor id (pass-through); 
 The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
 `data/defect_details_*.csv` and `data/public.workbench_defects.csv` / `public.workbench_defect_children.csv`.
 
+## Environments (uat / staging / dic_staging / dic_prod)
+
+Set exactly one of `UAT` / `STAGING` / `DIC_STAGING` / `DIC_PROD` to `true` in `.env` (or pass `--env staging` for one
+run). It picks the masters (`{env}` in `MASTER_PATH`), the output folder `<S3_ROOT>/dl_workbench_map/<env>/` and, for
+`dl_push.py`, the database `<ENV>_DB_HOST / _PORT / _NAME / _USER / _PASSWORD`. Each environment's masters have their own
+ids, so map and push with the same environment.
+
 ## Push to DHMS Postgres (`dl_push.py`) - daily sync
 
-Syncs `master_line_dl`, `child_line_dl` and `master_point` from `<S3_ROOT>/dl_workbench_map/latest/` (or `--from <folder>`) into
-`TARGET_DB_NAME` (`TARGET_DB_*` in `.env`), comparing with the rows already in the database.
+Syncs `master_line_dl`, `child_line_dl` and `master_point` from `<S3_ROOT>/dl_workbench_map/<env>/latest/` (or `--from <folder>`) into
+the active environment's database (`<ENV>_DB_*` in `.env`), comparing with the rows already in the database.
 
 ```
 python dl_push.py                    # dry run: everything inside a transaction, then rolled back
