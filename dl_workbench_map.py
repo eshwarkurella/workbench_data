@@ -211,8 +211,8 @@ def chainage_m(s):
 
 # ── master tables: defect type and UPC project ───────────────────────────────────────────────────────────
 # ids filled from master_upc_project (matched on the UPC: upc, then alternate_upcs)
-UPC_ID_COLS = ["region_id", "piu_id", "state_id", "contractor_id", "ae_ie_id", "nsv_zone_id", "dams_zone_id",
-               "das_zone_id"]
+# (dashcam data: only the dashcam zone das_zone_id; nsv_zone_id and dams_zone_id stay empty)
+UPC_ID_COLS = ["region_id", "piu_id", "state_id", "contractor_id", "ae_ie_id", "das_zone_id"]
 
 
 def key(v):

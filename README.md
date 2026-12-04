@@ -120,7 +120,7 @@ asset name are not columns. Ids come from `MASTER_PATH`: `master_defect_type` (D
 (case / spaces / separators ignored), matched on `defect_name` -> `defect_type_id` = `asset_type_id` = `id`, asset name =
 `asset_type`; children take the parent's) and `master_upc_project` (DL `ucc`
 matched on `upc`, then `alternate_upcs` -> `nh_number`, `region_id`, `piu_id`, `state_id`, `contractor_id`, `ae_ie_id`,
-zone ids; `upc_id` = `id` on points). Children take the parent's UPC ids. Text values stay in `raw_payload` /
+`das_zone_id` only (dashcam; `nsv_zone_id` / `dams_zone_id` stay empty); `upc_id` = `id` on points). Children take the parent's UPC ids. Text values stay in `raw_payload` /
 `metadata`; misses are listed in `summary.json`.
 
 | file | one row per | filled |
