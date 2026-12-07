@@ -141,6 +141,39 @@ Still to do: final child table schema; rows without a vendor id (pass-through); 
 The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
 `data/defect_details_*.csv` and `data/public.workbench_defects.csv` / `public.workbench_defect_children.csv`.
 
+## RMM input (`rmm_workbench_map.py`) - replaces the DL dump
+
+The client's DL dump is being replaced by the RMM defects pulled from the API (`datalake_rmm_defect.csv`, newest
+file under `RMM_DUMP_PATH`). `rmm_workbench_map.py` turns the RMM rows into the DL dump's columns and runs the same
+mapping, writing to the same `<S3_ROOT>/dl_workbench_map/<env>/` folder, so `dl_push.py` is unchanged. Run it instead
+of `dl_workbench_map.py` (not both: the last run wins `latest`).
+
+```
+python rmm_workbench_map.py                    # active environment from .env
+python rmm_workbench_map.py --env dic_staging
+```
+
+- `datalake_defect_id` (D/261206/0001) = the DL dump's `defect_code`; `payload.vendorDefectID` = `vendor_defect_id`.
+- One row per `datalake_defect_id` (latest `last_update_date`). `source` upper-cased (Dashcam = DASHCAM).
+- Rows without a vendor id (`payload.vendorDefectID` empty) are not matched: they go to `master_point` as they are
+  (`raw_payload.workbench.matched_via` = `no vendor id`).
+- Points are synced on `defect_code`, lines on `workbench_parent_id`, children on `child_id`: the same in both inputs,
+  so switching from the DL dump to RMM updates the rows already pushed instead of inserting them again.
+
+## Check the mapping (`check_mapping.py`)
+
+Reads the mapping output, the input file it used (from `summary.json`), the workbench and the masters, and checks row by
+row: every input defect is in exactly one place (parent / point / unmatched); a parent's vendor id really is one of its
+workbench children; a point's vendor id really is a workbench defect without children; unmatched really are not in the
+workbench; each parent has exactly its workbench children; status / UPC / dates / chainages / lat-long / source equal
+the input; defect type / UPC / PIU / state ids equal the masters. Prints PASS / FAIL per check with examples and a few
+sample rows; exit code 1 on a failure. Reads only.
+
+```
+python rmm_workbench_map.py && python check_mapping.py --input rmm     # map, then check
+python check_mapping.py --input dl --env dic_staging
+```
+
 ## Environments (uat / staging / dic_staging / dic_prod)
 
 Set exactly one of `UAT` / `STAGING` / `DIC_STAGING` / `DIC_PROD` to `true` in `.env` (or pass `--env staging` for one
@@ -159,7 +192,7 @@ python dl_push.py --apply            # write
 python dl_push.py --apply --no-points  # lines and children only
 ```
 
-- Keys: `master_line_dl.workbench_parent_id`, `child_line_dl.child_id`, `master_point.defect_id` (DL defect id).
+- Keys: `master_line_dl.workbench_parent_id`, `child_line_dl.child_id`, `master_point.defect_code` (D/261206/0001).
 - `master_point` also holds other sources: only rows whose `source_system` is one of ours (the sources in today's
   output, e.g. DASHCAM) are compared, updated or marked deleted. For points `defect_status`, `atr_status`,
   `defect_closed_date` and `atr_image` are compared and updated.

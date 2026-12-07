@@ -276,17 +276,19 @@ def field(rows, col):
 
 
 # ── mapping ──────────────────────────────────────────────────────────────────────────────────────────────
-def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None):
-    """Returns ({output name: DataFrame}, summary)."""
+def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None, no_vid_points=False):
+    """Returns ({output name: DataFrame}, summary).
+    no_vid_points: rows without a vendor id go to master_point (matched_via 'no vendor id') instead of being left out."""
     dl_cols = list(dl.columns)
     has_vid = dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")
     in_src = dl["source"].fillna("").str.strip().str.upper().isin({s.upper() for s in sources}) if sources \
         else pd.Series(True, index=dl.index)
-    v = dl[has_vid & in_src].copy()
+    v = dl[(has_vid | no_vid_points) & in_src].copy()
+    v["_vid"] = has_vid[v.index]
     # trim leading / trailing spaces in every DL text value (e.g. "Other      " -> "Other"); blank -> None
     for c in dl_cols:
         v[c] = v[c].map(lambda x: (x.strip() or None) if isinstance(x, str) else x)
-    v["_key"] = norm(v[vid_col])
+    v["_key"] = norm(v[vid_col]).where(v["_vid"], None)
     wc = wc.copy()
     wd = wd.copy()
     wc["_key"] = norm(wc["vendor_defect_id"])
@@ -297,6 +299,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     has_kids = wd[wd["defect_id"].isin(kids_n.index)]
     direct = v["_key"].map(dict(zip(has_kids["_key"], has_kids["defect_id"])))
     via_child = v["_key"].map(dict(zip(wc["_key"], wc["parent_id"])))
+    direct, via_child = direct.where(v["_vid"], None), via_child.where(v["_vid"], None)  # no vendor id: no match
     v["workbench_parent_id"] = direct.fillna(via_child)
     v["matched_via"] = None
     v.loc[direct.notna(), "matched_via"] = "parent id"
@@ -387,10 +390,12 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     # ---- points: workbench defect without children ----
     rest = v[v["workbench_parent_id"].isna()].copy()
     no_kids = wd[~wd["defect_id"].isin(kids_n.index)]
-    rest["workbench_defect_id"] = rest["_key"].map(dict(zip(no_kids["_key"], no_kids["defect_id"])))
-    pts = rest[rest["workbench_defect_id"].notna()].copy()
+    rest["workbench_defect_id"] = rest["_key"].map(dict(zip(no_kids["_key"], no_kids["defect_id"]))) \
+        .where(rest["_vid"], None)
+    pts = rest[rest["workbench_defect_id"].notna() | ~rest["_vid"]].copy()
     exact = pts[vid_col].str.strip().str.upper() == pts["workbench_defect_id"].str.upper()
     pts["matched_via"] = exact.map({True: "exact", False: "without _<survey id>"})
+    pts.loc[~pts["_vid"], "matched_via"] = "no vendor id"
     pdata = pts["workbench_defect_id"].map(wd_data).map(parse_json)
 
     M = pd.DataFrame(None, index=pts.index, columns=POINT_COLS, dtype=object)
@@ -431,6 +436,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "dl_rows": int(len(dl)),
         "dl_rows_with_vendor_id": int(has_vid.sum()),
         "dl_rows_with_vendor_id_other_sources_skipped": int((has_vid & ~in_src).sum()),
+        "rows_without_vendor_id": "pushed as points" if no_vid_points else "left out",
         "dl_rows_mapped": int(len(v)),
         "master_line_dl": int(len(P)),
         "master_line_dl_by_source": by_src(P["source_system"]),
@@ -440,6 +446,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "parents_by_child_count": {str(k): int(n) for k, n in P["child_count"].value_counts().sort_index().items()},
         "master_point": int(len(M)),
         "master_point_by_source": by_src(M["source_system"]),
+        "master_point_without_vendor_id": int((~pts["_vid"]).sum()),
         "unmatched": int(len(U)),
         "unmatched_by_reason": U["reason"].value_counts().to_dict(),
         "check_parents_points_unmatched": int(len(P) + len(M) + len(U)),
@@ -458,9 +465,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
 
 
 # ── main ─────────────────────────────────────────────────────────────────────────────────────────────────
-def main():
-    ap = argparse.ArgumentParser(description="Map the DL defect dump to workbench parent / child defects")
-    ap.add_argument("--dl", help="DL dump file / prefix / glob (default: DL_DUMP_PATH in .env)")
+def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False):
+    """name / path_setting / to_dl: rmm_workbench_map.py reuses this with its own input, turned into DL columns."""
+    ap = argparse.ArgumentParser(description=f"Map the {name} defects to workbench parent / child defects")
+    ap.add_argument("--dl", "--input", dest="dl",
+                    help=f"{name} file / prefix / glob (default: {path_setting} in .env)")
     ap.add_argument("--workbench", help="Folder with the workbench tables (default: WORKBENCH_PATH in .env)")
     ap.add_argument("--masters", help="Folder with master_defect_type.csv / master_upc_project.csv "
                                       "(default: MASTER_PATH in .env)")
@@ -471,10 +480,10 @@ def main():
     envname = active_env(a.env)
     print(f"  environment: {envname}")
 
-    dl_path = a.dl or os.getenv("DL_DUMP_PATH", "").strip()
+    dl_path = a.dl or os.getenv(path_setting, "").strip()
     wb_path = a.workbench or os.getenv("WORKBENCH_PATH", "").strip()
     if not dl_path or not wb_path:
-        sys.exit("Set DL_DUMP_PATH and WORKBENCH_PATH in .env (or pass --dl / --workbench).")
+        sys.exit(f"Set {path_setting} and WORKBENCH_PATH in .env (or pass --dl / --workbench).")
     vid_col = os.getenv("DL_VENDOR_ID_COLUMN", "").strip() or "vendor_defect_id"
     src_setting = os.getenv("MATCH_SOURCES")
     sources = tuple(s.strip() for s in (src_setting if src_setting is not None else "DASHCAM").split(",") if s.strip())
@@ -488,6 +497,8 @@ def main():
     dl = read_any(dl_file)
     # header spelling differs between dumps ('Vendor Defect Id' vs 'vendor_defect_id'): use snake_case
     dl.columns = [re.sub(r"[^0-9a-z]+", "_", str(c).strip().lower()).strip("_") for c in dl.columns]
+    if to_dl:
+        dl = to_dl(dl)
     wd = read_workbench_table(wb_path, "public.workbench_defects")
     wc = read_workbench_table(wb_path, "public.workbench_defect_children")
     if vid_col not in dl.columns:
@@ -502,8 +513,8 @@ def main():
     else:
         print("  MASTER_PATH not set: defect type and UPC ids left empty")
 
-    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup)
-    summary = {"environment": envname, "dl_file": dl_file, "workbench_path": wb_path, "master_path": masters,
+    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup, no_vid_points)
+    summary = {"input": name, "environment": envname, "dl_file": dl_file, "workbench_path": wb_path, "master_path": masters,
                **summary}
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -517,9 +528,9 @@ def main():
         target.upload(sp, *day_parts, "summary.json")
     target.replace_folder(day_parts, latest)
 
-    show = ["dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
+    show = ["input", "environment", "dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
             "dl_rows_mapped", "master_line_dl", "child_line_dl", "children_from_workbench_only",
-            "master_point", "unmatched", "check_parents_points_unmatched", "defect_type_not_in_master",
+            "master_point", "master_point_without_vendor_id", "unmatched", "check_parents_points_unmatched", "defect_type_not_in_master",
             "upc_not_in_master"]
     print(json.dumps({k: summary[k] for k in show}, indent=2))
     print(f"Formats {', '.join(FORMATS)}\n  written to {target.show(*day_parts)}\n  latest     {target.show(*latest)}")

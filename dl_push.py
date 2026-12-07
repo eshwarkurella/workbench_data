@@ -5,7 +5,7 @@ Each run compares today's output with the rows already in the database (no need 
     changed    (key in the table, status differs)  -> current_status updated (+ updated_at); a row marked
                                                       deleted that is back in the dump is un-deleted
     gone       (in the table, not in today's dump) -> marked deleted: is_deleted = true, deleted_at = now()
-Keys: master_line_dl.workbench_parent_id, child_line_dl.child_id, master_point.defect_id (DL defect id).
+Keys: master_line_dl.workbench_parent_id, child_line_dl.child_id, master_point.defect_code (D/261206/0001).
 A gone parent's children are marked too. Points: status, atr_status, defect_closed_date, atr_image are compared.
 
 DRY RUN by default: everything runs inside one transaction, which is rolled back. --apply commits.
@@ -176,27 +176,27 @@ POINT_UPDATE = ["defect_status", "atr_status", "defect_closed_date", "atr_image"
 
 def sync_points(cur, schema, t, M_all, max_share):
     """master_point holds other sources too: only rows whose source_system is one of ours (the sources in today's
-    output, e.g. DASHCAM) are compared, updated or marked deleted. Key: defect_id (the DL defect id).
+    output, e.g. DASHCAM) are compared, updated or marked deleted. Key: defect_code (D/261206/0001: DL defect_code = RMM datalake_defect_id).
     Returns (mass-delete problems, apply()) so the safety check runs before anything is written."""
     cols = table_columns(cur, schema, t)
-    need = [f"{t}.{c}" for c in ("defect_id", "source_system", "is_deleted", "deleted_at") if c not in cols]
+    need = [f"{t}.{c}" for c in ("defect_code", "source_system", "is_deleted", "deleted_at") if c not in cols]
     if need:
         raise RuntimeError(f"the point sync needs these columns: {need}")
     sources = sorted(set(M_all["source_system"].dropna()))
-    M = M_all[M_all["upc_id"].map(clean).notna() & M_all["defect_id"].map(clean).notna()].drop_duplicates("defect_id")
+    M = M_all[M_all["upc_id"].map(clean).notna() & M_all["defect_code"].map(clean).notna()].drop_duplicates("defect_code")
     use = usable(M, cols)
     problems = required_problems(t, M, use, cols)
     if problems:
         raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
     upd = [c for c in POINT_UPDATE if c in use and cols[c]["type"] in TEXT]
-    cur.execute(sql.SQL("SELECT defect_id, is_deleted{} FROM {} WHERE defect_id IS NOT NULL AND source_system = ANY(%s)"
+    cur.execute(sql.SQL("SELECT defect_code, is_deleted{} FROM {} WHERE defect_code IS NOT NULL AND source_system = ANY(%s)"
                         ).format(sql.SQL("").join(sql.SQL(", {}").format(sql.Identifier(c)) for c in upd),
                                  tbl(schema, t)), (sources,))
     db = {r[0]: {"deleted": bool(r[1]), "vals": r[2:]} for r in cur.fetchall()}
-    today = set(M_all["defect_id"].dropna())
+    today = set(M_all["defect_code"].dropna())
     gone = [k for k, v in db.items() if not v["deleted"] and k not in today]
-    new = M[~M["defect_id"].isin(db.keys())]
-    chg = [tuple([k] + [clean(x) for x in vals]) for k, *vals in M[["defect_id"] + upd].itertuples(index=False)
+    new = M[~M["defect_code"].isin(db.keys())]
+    chg = [tuple([k] + [clean(x) for x in vals]) for k, *vals in M[["defect_code"] + upd].itertuples(index=False)
            if k in db and (db[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db[k]["vals"])))]
     mass = too_many(t, len(gone), sum(not v["deleted"] for v in db.values()), max_share)
 
@@ -205,9 +205,9 @@ def sync_points(cur, schema, t, M_all, max_share):
         scope = ("source_system", sources)
         return {"points_in_file": len(M_all), "points_skipped_upc_not_in_master": len(M_all) - len(M),
                 "point_sources": sources, "points_in_table_before": len(db), "points_inserted": len(new),
-                "points_updated": update_rows(cur, schema, t, "defect_id", upd, chg, cols, scope),
+                "points_updated": update_rows(cur, schema, t, "defect_code", upd, chg, cols, scope),
                 "points_updated_columns": upd,
-                "points_marked_deleted": mark_deleted(cur, schema, t, "defect_id", gone, cols, scope),
+                "points_marked_deleted": mark_deleted(cur, schema, t, "defect_code", gone, cols, scope),
                 t: {"columns_written": use, "output_columns_not_in_table": [c for c in M.columns if c not in cols],
                     "table_columns_left_empty": [c for c in cols if c not in use and c != "id"]}}
     return mass, apply
