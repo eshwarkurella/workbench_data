@@ -184,6 +184,19 @@ def norm(s):
     return s.str.strip().str.upper()
 
 
+def jdump(o):
+    """json.dumps for the jsonb columns: NaN / inf (empty cells) become null; Postgres rejects a bare NaN."""
+    def fix(x):
+        if isinstance(x, float) and (x != x or x in (float("inf"), float("-inf"))):
+            return None
+        if isinstance(x, dict):
+            return {k: fix(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [fix(v) for v in x]
+        return x
+    return json.dumps(fix(o), ensure_ascii=False, default=str, allow_nan=False)
+
+
 def parse_json(s):
     try:
         return json.loads(s) if isinstance(s, str) and s.strip() else {}
@@ -342,9 +355,8 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["matched_via"] = par["matched_via"]
     P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
     # upc_project_id: master_upc_project id of the UPC (empty = UPC not in the master; dl_push.py skips those)
-    P["metadata"] = [json.dumps({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
-                                 "upc_project_id": u, "workbench": parse_json(wd_data.get(w))},
-                                ensure_ascii=False, default=str)
+    P["metadata"] = [jdump({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
+                                 "upc_project_id": u, "workbench": parse_json(wd_data.get(w))})
                      for t, c, a, da, u, w in zip(par["defect_type"], par["defect_type_clean"],
                                                   field(par["_t"], "asset_type"), par["asset_name"],
                                                   field(par["_u"], "id"), par["workbench_parent_id"])]
@@ -372,9 +384,8 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     ct = ch["parent_id"].map(pinfo["_t"])
     C["defect_type_id"] = field(ct, "id")
     C["asset_type_id"] = field(ct, "id")
-    C["metadata"] = [json.dumps({"defect_type": t, "wb_defect_type": w, "asset_name": a, "upc_project_id": u,
-                                 "workbench": {"created_by": cb, "created_at": ca, **parse_json(d)}},
-                                ensure_ascii=False, default=str)
+    C["metadata"] = [jdump({"defect_type": t, "wb_defect_type": w, "asset_name": a, "upc_project_id": u,
+                                 "workbench": {"created_by": cb, "created_at": ca, **parse_json(d)}})
                      for t, w, a, u, cb, ca, d in zip(ctype, own, field(ct, "asset_type"), field(pu, "id"),
                                                       ch.get("created_by"), ch.get("created_at"), ch["data"])]
     C["current_status"] = wbc.get("wb_status")
@@ -418,10 +429,9 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     if "atr_image" in pts:
         M["atr_image"] = pts["atr_image"]
     M["raw_payload"] = [
-        json.dumps({"defect_type": r["_type"], "asset_name": (r["_t"] or {}).get("asset_type"),
+        jdump({"defect_type": r["_type"], "asset_name": (r["_t"] or {}).get("asset_type"),
                     "dl": {c: r[c] for c in dl_cols},
-                    "workbench": {"defect_id": r["workbench_defect_id"], "matched_via": r["matched_via"], **d}},
-                   ensure_ascii=False, default=str)
+                    "workbench": {"defect_id": r["workbench_defect_id"], "matched_via": r["matched_via"], **d}})
         for (_, r), d in zip(pts.iterrows(), pdata)
     ]
 
