@@ -2,8 +2,9 @@
 
 Each run compares today's output with the rows already in the database (no need for yesterday's file):
     new        (key not in the table)              -> inserted
-    changed    (key in the table, status differs)  -> current_status updated (+ updated_at); a row marked
-                                                      deleted that is back in the dump is un-deleted
+    changed    (key in the table, status differs)  -> current_status, defect_status, atr_status, defect_closed_date
+                                                      updated (+ updated_at); a row marked deleted that is
+                                                      back in the dump is un-deleted
     gone       (in the table, not in today's dump) -> marked deleted: is_deleted = true, deleted_at = now()
 Keys: master_line_dl.workbench_parent_id, child_line_dl.child_id, master_point.defect_code (D/261206/0001).
 A gone parent's children are marked too. Points: status, atr_status, defect_closed_date, atr_image are compared.
@@ -39,6 +40,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
+import pandas as pd
 import psycopg2
 from dotenv import load_dotenv
 from psycopg2 import sql
@@ -136,7 +138,8 @@ def update_rows(cur, schema, t, key, cols, rows, tcols, scope=None):
     scope (column, values): only rows whose column is one of the values (e.g. our source_system)."""
     if not rows:
         return 0
-    sets = [sql.SQL("{} = v.{}").format(sql.Identifier(c), sql.Identifier(c)) for c in cols] + \
+    sets = [sql.SQL("{} = v.{}" + ("" if tcols[c]["type"] in TEXT else "::" + tcols[c]["type"])).format(
+        sql.Identifier(c), sql.Identifier(c)) for c in cols] + \
         [sql.SQL(x) for c, x in (("is_deleted", "is_deleted = false"), ("deleted_at", "deleted_at = NULL"),
                                  ("updated_at", "updated_at = now()")) if c in tcols]
     where = sql.SQL("t.{} = v.k").format(sql.Identifier(key))
@@ -163,6 +166,11 @@ def mark_deleted(cur, schema, t, key, keys, tcols, scope=None):
 
 
 def same(a, b):
+    if isinstance(b, datetime) and clean(a):
+        try:
+            return pd.Timestamp(a).tz_localize(None) == pd.Timestamp(b).tz_localize(None)
+        except (ValueError, TypeError):
+            return False
     return (clean(a) or "").strip().lower() == (clean(b) or "").strip().lower()
 
 
@@ -172,6 +180,7 @@ def too_many(t, gone, active, max_share):
 
 TEXT = {"text", "character varying", "character"}
 POINT_UPDATE = ["defect_status", "atr_status", "defect_closed_date", "atr_image"]
+LINE_UPDATE = ["current_status", "defect_status", "atr_status", "defect_closed_date"]
 
 
 def sync_points(cur, schema, t, M_all, max_share):
@@ -188,7 +197,7 @@ def sync_points(cur, schema, t, M_all, max_share):
     problems = required_problems(t, M, use, cols)
     if problems:
         raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
-    upd = [c for c in POINT_UPDATE if c in use and cols[c]["type"] in TEXT]
+    upd = [c for c in POINT_UPDATE if c in use]
     cur.execute(sql.SQL("SELECT defect_code, is_deleted{} FROM {} WHERE defect_code IS NOT NULL AND source_system = ANY(%s)"
                         ).format(sql.SQL("").join(sql.SQL(", {}").format(sql.Identifier(c)) for c in upd),
                                  tbl(schema, t)), (sources,))
@@ -267,14 +276,17 @@ def main():
             raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
 
         # ── parents ──
-        cur.execute(sql.SQL("SELECT workbench_parent_id, id, current_status, is_deleted FROM {} "
-                            "WHERE workbench_parent_id IS NOT NULL").format(tbl(schema, pt)))
-        db_p = {r[0]: {"id": r[1], "status": r[2], "deleted": bool(r[3])} for r in cur.fetchall()}
+        p_upd = [c for c in LINE_UPDATE if c in pcols and (c == "current_status" or c in P.columns)]
+        cur.execute(sql.SQL("SELECT workbench_parent_id, id, is_deleted, {} FROM {} "
+                            "WHERE workbench_parent_id IS NOT NULL").format(
+            sql.SQL(", ").join(map(sql.Identifier, p_upd)), tbl(schema, pt)))
+        db_p = {r[0]: {"id": r[1], "deleted": bool(r[2]), "vals": r[3:]} for r in cur.fetchall()}
         active = sum(not v["deleted"] for v in db_p.values())
         gone_p = [k for k, v in db_p.items() if not v["deleted"] and k not in today_p]
         new_p = P[~P["workbench_parent_id"].isin(db_p.keys())]
-        chg_p = [(k, s) for k, s in zip(P["workbench_parent_id"], P["current_status"])
-                 if k in db_p and (db_p[k]["deleted"] or not same(s, db_p[k]["status"]))]
+        chg_p = [tuple([k] + [clean(x) for x in vals])
+                 for k, *vals in P[["workbench_parent_id"] + p_upd].itertuples(index=False, name=None)
+                 if k in db_p and (db_p[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db_p[k]["vals"])))]
 
         # ── children (of every parent of ours in the table, plus the new ones) ──
         ids = insert(cur, schema, pt, new_p, p_use, pcols, returning=True)
@@ -306,8 +318,8 @@ def main():
         insert(cur, schema, ct, new_c, c_use, ccols)
         report.update({
             "parents_in_table_before": len(db_p), "parents_inserted": len(new_p),
-            "parents_status_updated": update_rows(cur, schema, pt, "workbench_parent_id", ["current_status"], chg_p,
-                                                  pcols),
+            "parents_status_updated": update_rows(cur, schema, pt, "workbench_parent_id", p_upd, chg_p, pcols),
+            "parents_updated_columns": p_upd,
             "parents_marked_deleted": mark_deleted(cur, schema, pt, "workbench_parent_id", gone_p, pcols),
             "children_in_table_before": len(db_c), "children_inserted": len(new_c),
             "children_status_updated": update_rows(cur, schema, ct, "child_id", ["current_status"], chg_c, ccols),
