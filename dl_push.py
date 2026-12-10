@@ -124,9 +124,29 @@ def tbl(schema, t):
     return sql.SQL("{}.{}").format(sql.Identifier(schema), sql.Identifier(t))
 
 
+def bad_json(t, df, cols, tcols):
+    """json / jsonb columns whose value Postgres would reject: [table.column: n rows, e.g. value]."""
+    def ok(v):
+        try:
+            json.loads(v, parse_constant=lambda x: 1 / 0)
+            return True
+        except Exception:
+            return False
+    out = []
+    for c in cols:
+        if tcols[c]["type"] in ("json", "jsonb"):
+            vals = [v for v in df[c].map(clean) if v is not None and not ok(v)]
+            if vals:
+                out.append(f"{t}.{c}: {len(vals):,} rows, e.g. {vals[0][:300]!r}")
+    return out
+
+
 def insert(cur, schema, t, df, cols, tcols, returning=False):
     if not len(df):
         return []
+    bad = bad_json(t, df, cols, tcols)
+    if bad:
+        raise RuntimeError(f"not valid JSON for a json column (rerun dl_workbench_map.py?): {bad}")
     stmt = sql.SQL("INSERT INTO {} ({}) VALUES %s" + (" RETURNING id" if returning else "")).format(
         tbl(schema, t), sql.SQL(", ").join(map(sql.Identifier, cols)))
     return execute_values(cur, stmt, rows_for(df, cols), template=template(cols, tcols),
