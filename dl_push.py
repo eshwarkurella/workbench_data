@@ -136,7 +136,7 @@ def bad_json(t, df, cols, tcols):
     out = []
     for c in cols:
         if tcols[c]["type"] in ("json", "jsonb"):
-            vals = [v for v in df[c].map(clean) if v is not None and not ok(v)]
+            vals = [s for s in (clean(v) for v in df[c]) if s is not None and not ok(s)]  # NaN / empty skipped
             if vals:
                 out.append(f"{t}.{c}: {len(vals):,} rows, e.g. {vals[0][:300]!r}")
     return out
