@@ -144,6 +144,7 @@ def bad_json(t, df, cols, tcols):
 def insert(cur, schema, t, df, cols, tcols, returning=False):
     if not len(df):
         return []
+    df = json_images(df, cols, tcols)
     bad = bad_json(t, df, cols, tcols)
     if bad:
         raise RuntimeError(f"not valid JSON for a json column (rerun dl_workbench_map.py?): {bad}")
@@ -185,7 +186,31 @@ def mark_deleted(cur, schema, t, key, keys, tcols, scope=None):
     return cur.rowcount
 
 
+def as_json_list(v):
+    """A plain URL (or comma-separated URLs) -> '["url", ...]', the app's format for json image columns.
+    A value that is already JSON is kept."""
+    v = clean(v)
+    if v is None:
+        return None
+    try:
+        json.loads(v, parse_constant=lambda x: 1 / 0)
+        return v
+    except Exception:
+        return json.dumps([u.strip() for u in v.split(",") if u.strip()], ensure_ascii=False)
+
+
+def json_images(df, cols, tcols):
+    """Image columns that are json in the table get the JSON list format."""
+    fix = [c for c in cols if "image" in c and tcols[c]["type"] in ("json", "jsonb")]
+    return df.assign(**{c: df[c].map(as_json_list) for c in fix}) if fix and len(df) else df
+
+
 def same(a, b):
+    if isinstance(b, (list, dict)):  # json column read back from the DB
+        try:
+            return json.loads(clean(a) or "null") == b
+        except ValueError:
+            return False
     if isinstance(b, datetime) and clean(a):
         try:
             return pd.Timestamp(a).tz_localize(None) == pd.Timestamp(b).tz_localize(None)
@@ -214,6 +239,7 @@ def sync_points(cur, schema, t, M_all, max_share):
     sources = sorted(set(M_all["source_system"].dropna()))
     M = M_all[M_all["upc_id"].map(clean).notna() & M_all["defect_code"].map(clean).notna()].drop_duplicates("defect_code")
     use = usable(M, cols)
+    M = json_images(M, use, cols)
     problems = required_problems(t, M, use, cols)
     if problems:
         raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
