@@ -38,6 +38,7 @@ import argparse
 import json
 import os
 import sys
+import traceback
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -383,6 +384,8 @@ def main():
     except Exception as e:
         conn.rollback()
         report["result"] = f"FAILED, rolled back: {type(e).__name__}: {str(e).strip().splitlines()[0]}"
+        report["traceback"] = traceback.format_exc()
+        print(report["traceback"], file=sys.stderr)
     finally:
         conn.close()
 
