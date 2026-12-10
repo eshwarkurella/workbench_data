@@ -50,6 +50,8 @@ load_dotenv()
 
 OUT_DIR = "dl_workbench_map"
 ENVS = ["uat", "staging", "dic_staging", "dic_prod"]  # .env: UAT=true / STAGING=true / DIC_STAGING=true / DIC_PROD=true
+# folder name of each environment under MASTER_PATH ({env}); S3 is case-sensitive
+MASTER_DIRS = {"uat": "uat", "staging": "Staging", "dic_staging": "DIC_Staging", "dic_prod": "DIC_Prod"}
 
 
 def active_env(cli=None):
@@ -504,7 +506,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
     if vid_col not in dl.columns:
         sys.exit(f"Column {vid_col!r} not in the DL dump (set DL_VENDOR_ID_COLUMN). Columns: {list(dl.columns)}")
 
-    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip().replace("{env}", envname)
+    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip().replace("{env}", MASTER_DIRS[envname])
     mdt = mup = None
     if masters:
         sep = "/" if masters.startswith("s3://") else os.sep

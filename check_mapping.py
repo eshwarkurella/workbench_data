@@ -99,7 +99,7 @@ def main():
     summary = read_json(out.rstrip("/\\") + sep + "summary.json")
     src_file = a.file or summary["dl_file"]
     wb = a.workbench or os.getenv("WORKBENCH_PATH", "").strip()
-    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip().replace("{env}", envname)
+    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip().replace("{env}", m.MASTER_DIRS[envname])
     print(f"  environment {envname}, output {out}\n  input {src_file}")
 
     # input, as the mapper sees it
@@ -161,7 +161,8 @@ def main():
     via = raw.map(lambda r: (r.get("workbench") or {}).get("matched_via"))
     mk = M["defect_code"].map(by_code["_key"])
     mv = M["defect_code"].map(by_code["_vid"])
-    ok = [(w is None and not v) if via_ == "no vendor id" else (bool(v) and k == wd_key.get(w) and w not in kids.index)
+    # an empty workbench id can come back as None or NaN
+    ok = [(txt(w) in ("", "nan") and not v) if via_ == "no vendor id" else (bool(v) and k == wd_key.get(w) and w not in kids.index)
           for w, k, v, via_ in zip(wid, mk, mv, via)]
     ck.add("point: vendor id = workbench defect without children (or none)", pd.Series(ok),
            pd.DataFrame({"defect_code": M["defect_code"], "vendor_id": mk, "workbench_defect_id": wid, "via": via}))
@@ -217,6 +218,27 @@ def main():
     print(f"\n  input defects {dl['defect_code'].nunique():,} (without vendor id {int((~dl['_vid']).sum()):,})  ->  "
           f"parents {len(P):,}, children {len(C):,}, points {len(M):,}, unmatched {len(U):,}\n")
     failed = ck.report()
+
+    # ── where are the unmatched vendor ids? (information, not a check) ──
+    ids = U.loc[first.values, "defect_code"].map(by_code[vid]).dropna().unique()
+    if len(ids):
+        texts = {f"{t}.{c}": "\n".join(df[c].dropna().astype(str)).lower()
+                 for t, df in (("workbench_defects", wd), ("workbench_defect_children", wc)) for c in df.columns}
+        found, nowhere = {}, []
+        for i in ids:
+            core = (m.norm(pd.Series([i])).iloc[0] or "").lower()
+            hits = [k for k, t in texts.items() if str(i).strip().lower() in t or (len(core) >= 6 and core in t)]
+            for h in hits:
+                found[h] = found.get(h, 0) + 1
+            if not hits:
+                nowhere.append(i)
+        print(f"\n  unmatched vendor ids ({len(ids)}) searched as text in every workbench column:")
+        for k, n in sorted(found.items(), key=lambda x: -x[1]):
+            print(f"    found in {k:<45} {n:>5}")
+        print(f"    found nowhere in the workbench                    {len(nowhere):>5}")
+        print(f"    e.g. unmatched vendor ids: {list(ids[:3])}")
+        print(f"    e.g. workbench child vendor ids: {list(wc['vendor_defect_id'].dropna().head(2))}, "
+              f"workbench defect ids: {list(wd['defect_id'].dropna().head(2))}")
 
     print("\n  samples (input -> output)")
     for t, df in (("master_line_dl", P), ("master_point", M)):
