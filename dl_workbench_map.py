@@ -14,6 +14,7 @@ trimming, uppercasing and removing a trailing _<survey id>:
                  every workbench child of that parent goes to the child table, also those the DL lacks.
     point        the vendor id is a workbench defect without children.
     unmatched    the vendor id is not in the workbench.
+    upc_not_in_master   points and line parents whose UPC is not in master_upc_project (dl_push.py skips them).
 
 Output, under S3_ROOT (or --local folder), in <root>/dl_workbench_map/<env>/year=…/month=…/day=…/ and …/<env>/latest/
 (<env>: the one set to true in .env - UAT / STAGING / DIC_STAGING / DIC_PROD - or --env)
@@ -472,7 +473,19 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "upc_not_in_master": pd.concat([pts.loc[pts["_u"].isna(), "ucc"], par.loc[par["_u"].isna(), "ucc"]])
                              .fillna("<blank>").value_counts().to_dict(),
     }
-    out = {"master_point": M, "master_line_dl": P, "child_line_dl": C, "unmatched": U}
+    # rows dl_push.py skips because the UPC is not in master_upc_project (they are still in master_point /
+    # master_line_dl with an empty UPC id); one file to hand to the app team
+    def no_upc(df, kind, wb_col):
+        x = df[df["_u"].isna()]
+        get = lambda c: x[c] if c in x else pd.Series(None, index=x.index, dtype=object)
+        return pd.DataFrame({"kind": kind, "upc": get("ucc"), "defect_code": get("defect_code"),
+                             "defect_id": get("defect_id"), "vendor_defect_id": get("vendor_defect_id"),
+                             "source": get("source"), "defect_type": get("_type") if "_type" in x else get("defect_type"),
+                             "defect_status": get("defect_status"), "workbench_id": get(wb_col)})
+    NU = pd.concat([no_upc(pts, "point", "workbench_defect_id"), no_upc(par, "line parent", "workbench_parent_id")])
+    NU["children"] = NU["workbench_id"].map(kids_n).where(NU["kind"] == "line parent")
+    summary["upc_not_in_master_rows"] = int(len(NU))
+    out = {"master_point": M, "master_line_dl": P, "child_line_dl": C, "unmatched": U, "upc_not_in_master": NU}
     return {k: df.reset_index(drop=True) for k, df in out.items()}, summary
 
 
@@ -543,7 +556,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
     show = ["input", "environment", "dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
             "dl_rows_mapped", "master_line_dl", "child_line_dl", "children_from_workbench_only",
             "master_point", "master_point_without_vendor_id", "unmatched", "check_parents_points_unmatched", "defect_type_not_in_master",
-            "upc_not_in_master"]
+            "upc_not_in_master_rows", "upc_not_in_master"]
     print(json.dumps({k: summary[k] for k in show}, indent=2))
     print(f"Formats {', '.join(FORMATS)}\n  written to {target.show(*day_parts)}\n  latest     {target.show(*latest)}")
 

@@ -109,6 +109,9 @@ Mapped: DL rows of `MATCH_SOURCES` (default `DASHCAM`; blank = every source) wit
   go to the child table, also those the DL does not have.
 - **point**: the vendor id is a workbench defect without children (`<vendor id>_<survey id>`).
 - **unmatched**: the vendor id is not in the workbench.
+- **upc_not_in_master**: points and line parents whose UPC is not in `master_upc_project` (kind, upc, defect_code,
+  defect_id, vendor_defect_id, source, defect_type, defect_status, workbench_id, children). They are also in
+  master_point / master_line_dl with an empty UPC id; `dl_push.py` skips them until the UPC is added to the master.
 
 Output under `<S3_ROOT>/dl_workbench_map/<env>/year=…/month=…/day=…/` and `…/dl_workbench_map/<env>/latest/`
 (Parquet and CSV, per `EXPORT_FORMATS`). Columns with no source yet are left empty. DL text values are trimmed
