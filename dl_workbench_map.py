@@ -81,6 +81,19 @@ def active_env(cli=None):
 DATA_EXT = (".csv", ".parquet", ".xlsx", ".xls")
 SURVEY_ID = os.getenv("SURVEY_ID_REGEX") or r"N/[0-9]{5}/[0-9]{5}/[A-Z]{2}_[0-9]{3}_[0-9]{6}"
 SUFFIX_RE = re.compile(rf"_{SURVEY_ID}$")
+# real Datalake defect ids only (D/260909/0293); test rows like D/TEST/0001 are left out
+DEFECT_CODE = os.getenv("DEFECT_CODE_REGEX") or r"D/[0-9]{6}/[0-9]{4,}"
+
+
+def real_code(s):
+    """True where the defect_code is a real Datalake defect id."""
+    return s.fillna("").astype(str).str.strip().str.fullmatch(DEFECT_CODE)
+
+
+def iso_utc(s):
+    """last_update_date -> ISO text in UTC (None when empty / not a date), for comparing in dl_push.py."""
+    t = pd.to_datetime(s, errors="coerce", utc=True)
+    return t.map(lambda x: x.isoformat() if pd.notna(x) else None)
 
 # ── target table columns (in table order) ────────────────────────────────────────────────────────────────
 POINT_COLS = [
@@ -312,8 +325,13 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     has_vid = dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")
     in_src = dl["source"].fillna("").str.strip().str.upper().isin({s.upper() for s in sources}) if sources \
         else pd.Series(True, index=dl.index)
-    v = dl[(has_vid | no_vid_points) & in_src].copy()
+    ok_code = real_code(dl["defect_code"]) if "defect_code" in dl else pd.Series(True, index=dl.index)
+    bad_code = dl[(has_vid | no_vid_points) & in_src & ~ok_code]
+    v = dl[(has_vid | no_vid_points) & in_src & ok_code].copy()
     v["_vid"] = has_vid[v.index]
+    # source's last update (RMM last_update_date; the DL dump has none): stored in metadata / raw_payload as
+    # source_last_update, so dl_push.py only overwrites a row with newer data
+    v["_src_ts"] = iso_utc(v["last_update_date"]) if "last_update_date" in v else None
     # trim leading / trailing spaces in every DL text value (e.g. "Other      " -> "Other"); blank -> None
     for c in dl_cols:
         v[c] = v[c].map(lambda x: (x.strip() or None) if isinstance(x, str) else x)
@@ -370,10 +388,12 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
     # upc_project_id: master_upc_project id of the UPC (empty = UPC not in the master; dl_push.py skips those)
     P["metadata"] = [jdump({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
-                                 "upc_project_id": u, "workbench": parse_json(wd_data.get(w))})
-                     for t, c, a, da, u, w in zip(par["defect_type"], par["defect_type_clean"],
-                                                  field(par["_t"], "asset_type"), par["asset_name"],
-                                                  field(par["_u"], "id"), par["workbench_parent_id"])]
+                                 "upc_project_id": u, "source_last_update": ts,
+                                 "workbench": parse_json(wd_data.get(w))})
+                     for t, c, a, da, u, w, ts in zip(par["defect_type"], par["defect_type_clean"],
+                                                      field(par["_t"], "asset_type"), par["asset_name"],
+                                                      field(par["_u"], "id"), par["workbench_parent_id"],
+                                                      par["_src_ts"])]
     for c in PARENT_DL_EXTRA:
         P[c] = par[c] if c in par else None
     P = P.rename(columns={"defect_id": "dl_defect_id"})
@@ -444,6 +464,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         M["atr_image"] = pts["atr_image"]
     M["raw_payload"] = [
         jdump({"defect_type": r["_type"], "asset_name": (r["_t"] or {}).get("asset_type"),
+                    "source_last_update": r["_src_ts"],
                     "dl": {c: r[c] for c in dl_cols},
                     "workbench": {"defect_id": r["workbench_defect_id"], "matched_via": r["matched_via"], **d}})
         for (_, r), d in zip(pts.iterrows(), pdata)
@@ -473,6 +494,9 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "master_point": int(len(M)),
         "master_point_by_source": by_src(M["source_system"]),
         "master_point_without_vendor_id": int((~pts["_vid"]).sum()),
+        "skipped_defect_code_not_real": int(len(bad_code)),
+        "skipped_defect_code_examples": bad_code["defect_code"].dropna().astype(str).head(5).tolist()
+        if "defect_code" in bad_code else [],
         "unmatched": int(len(U)),
         "unmatched_by_reason": U["reason"].value_counts().to_dict(),
         "check_parents_points_unmatched": int(len(P) + len(M) + len(U)),
@@ -575,7 +599,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
 
     show = ["input", "environment", "dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
             "dl_rows_mapped", "master_line_dl", "child_line_dl", "children_from_workbench_only",
-            "master_point", "master_point_without_vendor_id", "unmatched", "check_parents_points_unmatched", "defect_type_not_in_master",
+            "master_point", "master_point_without_vendor_id", "skipped_defect_code_not_real", "unmatched", "check_parents_points_unmatched", "defect_type_not_in_master",
             "upc_not_in_master_rows", "upc_not_in_master"]
     print(json.dumps({k: summary[k] for k in show}, indent=2))
     print(f"Formats {', '.join(FORMATS)}\n  written to {target.show(*day_parts)}\n  latest     {target.show(*latest)}")

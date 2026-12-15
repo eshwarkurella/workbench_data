@@ -114,6 +114,7 @@ def main():
     dl = dl.apply(lambda c: c.map(lambda x: (x.strip() or None) if isinstance(x, str) else x))
     if sources:
         dl = dl[dl["source"].fillna("").str.upper().isin(sources)]
+    dl = dl[m.real_code(dl["defect_code"])]  # the mapper leaves out test ids (D/TEST/...)
     has_vid = dl[vid].notna()
     if a.input == "dl":
         dl = dl[has_vid]

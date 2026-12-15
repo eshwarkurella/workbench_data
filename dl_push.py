@@ -1,13 +1,19 @@
 """Sync the DL line parents, children and points (output of dl_workbench_map.py) into the DHMS Postgres tables.
 
-Each run compares today's output with the rows already in the database (no need for yesterday's file):
+UPSERT: each run compares today's output with the rows already in the database:
     new        (key not in the table)              -> inserted
     changed    (key in the table, status differs)  -> current_status, defect_status, atr_status, defect_closed_date
                                                       updated (+ updated_at); a row marked deleted that is
-                                                      back in the dump is un-deleted
-    gone       (in the table, not in today's dump) -> marked deleted: is_deleted = true, deleted_at = now()
+                                                      back is un-deleted
+    missing    (in the table, not in today's file) -> left as it is (RMM stops sending a defect once it is
+                                                      Closed and delivered; a missing row is not deleted)
+Newer data wins: the source's last_update_date (RMM) is kept in metadata / raw_payload as source_last_update. A row
+is updated only when the incoming date is newer than the stored one; a row without a stored date (e.g. loaded from
+the DL dump) takes any change, and undated data (DL dump) never overwrites a row that has a date.
+--delete-missing: the old full sync (missing rows marked is_deleted = true, deleted_at = now()); only for a file that
+holds every defect.
 Keys: master_line_dl.workbench_parent_id, child_line_dl.child_id, master_point.defect_code (D/261206/0001).
-A gone parent's children are marked too. Points: status, atr_status, defect_closed_date, atr_image are compared.
+Points: status, atr_status, defect_closed_date, atr_image are compared.
 
 DRY RUN by default: everything runs inside one transaction, which is rolled back. --apply commits.
 
@@ -22,8 +28,9 @@ DRY RUN by default: everything runs inside one transaction, which is rolled back
     empty in every row are not sent and a NOT NULL column with a default gets the default when empty.
   * Child -> parent: a numeric / uuid child parent_id gets the parent's database id, a text one the
     workbench parent id (PAR-...).
-  * Safety: when more than MAX_DELETE_SHARE (default 0.2) of the active rows would be marked deleted
-    (e.g. a broken or partial dump), the run stops unless --allow-mass-delete.
+  * Safety (--delete-missing only): when more than MAX_DELETE_SHARE (default 0.2) of the active rows would be
+    marked deleted (e.g. a broken or partial dump), the run stops unless --allow-mass-delete.
+  * An empty table in the output (e.g. an RMM batch with no line parents) is skipped.
   * master_point also holds other sources: only rows whose source_system is one of ours (the sources in
     today's output, e.g. DASHCAM) are compared, updated or marked deleted. Points need upc_id (UPC in the
     master) to be inserted. --no-points skips master_point.
@@ -155,20 +162,30 @@ def insert(cur, schema, t, df, cols, tcols, returning=False):
                           page_size=max(len(df), 1) if returning else 1000, fetch=returning) or []
 
 
-def update_rows(cur, schema, t, key, cols, rows, tcols, scope=None):
+def update_rows(cur, schema, t, key, cols, rows, tcols, scope=None, stamp=None):
     """rows [(key, value per col)] -> those columns set, un-deleted, updated_at = now().
-    scope (column, values): only rows whose column is one of the values (e.g. our source_system)."""
+    scope (column, values): only rows whose column is one of the values (e.g. our source_system).
+    stamp: json column (metadata / raw_payload); each row then ends with its source_last_update, which is
+    written into that column (the rest of the JSON is kept)."""
     if not rows:
         return 0
+    stamp = stamp if stamp in tcols else None
+    if not stamp and rows and len(rows[0]) > len(cols) + 1:
+        rows = [r[:len(cols) + 1] for r in rows]
     sets = [sql.SQL("{} = v.{}" + ("" if tcols[c]["type"] in TEXT else "::" + tcols[c]["type"])).format(
         sql.Identifier(c), sql.Identifier(c)) for c in cols] + \
         [sql.SQL(x) for c, x in (("is_deleted", "is_deleted = false"), ("deleted_at", "deleted_at = NULL"),
                                  ("updated_at", "updated_at = now()")) if c in tcols]
+    if stamp:
+        sets.append(sql.SQL("{c} = CASE WHEN v._ts IS NULL THEN t.{c} ELSE (COALESCE(NULLIF(t.{c}::text, '')::jsonb, "
+                            "'{{}}'::jsonb) || jsonb_build_object('source_last_update', v._ts))::" + tcols[stamp]["type"] +
+                            " END").format(c=sql.Identifier(stamp)))
     where = sql.SQL("t.{} = v.k").format(sql.Identifier(key))
     if scope:
         where += sql.SQL(" AND t.{} = ANY({})").format(sql.Identifier(scope[0]), sql.Literal(list(scope[1])))
     stmt = sql.SQL("UPDATE {} AS t SET {} FROM (VALUES %s) AS v({}) WHERE {}").format(
-        tbl(schema, t), sql.SQL(", ").join(sets), sql.SQL(", ").join(map(sql.Identifier, ["k"] + cols)), where)
+        tbl(schema, t), sql.SQL(", ").join(sets),
+        sql.SQL(", ").join(map(sql.Identifier, ["k"] + cols + (["_ts"] if stamp else []))), where)
     execute_values(cur, stmt, rows, page_size=1000)
     return len(rows)
 
@@ -206,6 +223,26 @@ def json_images(df, cols, tcols):
     return df.assign(**{c: df[c].map(as_json_list) for c in fix}) if fix and len(df) else df
 
 
+def stamp_of(js):
+    """source_last_update from our metadata / raw_payload JSON text (None when absent)."""
+    try:
+        return (json.loads(js) if isinstance(js, str) and js.strip() else {}).get("source_last_update")
+    except ValueError:
+        return None
+
+
+def newer(incoming, stored):
+    """May data dated `incoming` overwrite a row dated `stored`? Undated data never overwrites dated data."""
+    if not stored:
+        return True
+    if not incoming:
+        return False
+    try:
+        return pd.Timestamp(incoming) > pd.Timestamp(stored)
+    except (ValueError, TypeError):
+        return True
+
+
 def same(a, b):
     if isinstance(b, (list, dict)):  # json column read back from the DB
         try:
@@ -229,7 +266,7 @@ POINT_UPDATE = ["defect_status", "atr_status", "defect_closed_date", "atr_image"
 LINE_UPDATE = ["current_status", "defect_status", "atr_status", "defect_closed_date"]
 
 
-def sync_points(cur, schema, t, M_all, max_share):
+def sync_points(cur, schema, t, M_all, max_share, delete_missing=False):
     """master_point holds other sources too: only rows whose source_system is one of ours (the sources in today's
     output, e.g. DASHCAM) are compared, updated or marked deleted. Key: defect_code (D/261206/0001: DL defect_code = RMM datalake_defect_id).
     Returns (mass-delete problems, apply()) so the safety check runs before anything is written."""
@@ -241,19 +278,28 @@ def sync_points(cur, schema, t, M_all, max_share):
     M = M_all[M_all["upc_id"].map(clean).notna() & M_all["defect_code"].map(clean).notna()].drop_duplicates("defect_code")
     use = usable(M, cols)
     M = json_images(M, use, cols)
-    problems = required_problems(t, M, use, cols)
+    problems = required_problems(t, M, use, cols) if len(M) else []
     if problems:
         raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
     upd = [c for c in POINT_UPDATE if c in use]
-    cur.execute(sql.SQL("SELECT defect_code, is_deleted{} FROM {} WHERE defect_code IS NOT NULL AND source_system = ANY(%s)"
-                        ).format(sql.SQL("").join(sql.SQL(", {}").format(sql.Identifier(c)) for c in upd),
+    stored = (sql.SQL("NULLIF(raw_payload::text, '')::jsonb ->> 'source_last_update'") if "raw_payload" in cols
+              else sql.SQL("NULL"))
+    cur.execute(sql.SQL("SELECT defect_code, is_deleted, {}{} FROM {} WHERE defect_code IS NOT NULL AND source_system = ANY(%s)"
+                        ).format(stored, sql.SQL("").join(sql.SQL(", {}").format(sql.Identifier(c)) for c in upd),
                                  tbl(schema, t)), (sources,))
-    db = {r[0]: {"deleted": bool(r[1]), "vals": r[2:]} for r in cur.fetchall()}
+    db = {r[0]: {"deleted": bool(r[1]), "ts": r[2], "vals": r[3:]} for r in cur.fetchall()}
     today = set(M_all["defect_code"].dropna())
-    gone = [k for k, v in db.items() if not v["deleted"] and k not in today]
+    gone = [k for k, v in db.items() if not v["deleted"] and k not in today] if delete_missing else []
     new = M[~M["defect_code"].isin(db.keys())]
-    chg = [tuple([k] + [clean(x) for x in vals]) for k, *vals in M[["defect_code"] + upd].itertuples(index=False)
-           if k in db and (db[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db[k]["vals"])))]
+    ts = M["raw_payload"].map(stamp_of) if "raw_payload" in M else pd.Series(None, index=M.index)
+    chg, older = [], 0
+    for (k, *vals), s in zip(M[["defect_code"] + upd].itertuples(index=False, name=None), ts):
+        if k not in db or not (db[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db[k]["vals"]))):
+            continue
+        if newer(s, db[k]["ts"]):
+            chg.append(tuple([k] + [clean(x) for x in vals] + [s]))
+        else:
+            older += 1
     mass = too_many(t, len(gone), sum(not v["deleted"] for v in db.values()), max_share)
 
     def apply():
@@ -261,8 +307,9 @@ def sync_points(cur, schema, t, M_all, max_share):
         scope = ("source_system", sources)
         return {"points_in_file": len(M_all), "points_skipped_upc_not_in_master": len(M_all) - len(M),
                 "point_sources": sources, "points_in_table_before": len(db), "points_inserted": len(new),
-                "points_updated": update_rows(cur, schema, t, "defect_code", upd, chg, cols, scope),
+                "points_updated": update_rows(cur, schema, t, "defect_code", upd, chg, cols, scope, stamp="raw_payload"),
                 "points_updated_columns": upd,
+                "points_not_updated_db_newer": older,
                 "points_marked_deleted": mark_deleted(cur, schema, t, "defect_code", gone, cols, scope),
                 t: {"columns_written": use, "output_columns_not_in_table": [c for c in M.columns if c not in cols],
                     "table_columns_left_empty": [c for c in cols if c not in use and c != "id"]}}
@@ -276,6 +323,8 @@ def main():
     ap.add_argument("--apply", action="store_true", help="Commit (default: dry run, rolled back)")
     ap.add_argument("--env", help=f"One of {ENVS} (default: the one set to true in .env)")
     ap.add_argument("--no-points", action="store_true", help="Skip master_point")
+    ap.add_argument("--delete-missing", action="store_true",
+                    help="Full sync: mark rows missing from today's file deleted (default: upsert only, no deletes)")
     ap.add_argument("--allow-mass-delete", action="store_true",
                     help="Mark rows deleted even when more than MAX_DELETE_SHARE of the active rows would go")
     a = ap.parse_args()
@@ -301,6 +350,7 @@ def main():
     conn, db = connect(envname)
     cur = conn.cursor()
     report = {"run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "mode": "apply" if a.apply else "dry run",
+              "deletes": "missing rows marked deleted" if a.delete_missing else "off (upsert only)",
               "environment": envname,
               "input": src, "database": db, "schema": schema,
               "parents_in_file": len(P_all), "parents_skipped_upc_not_in_master": int(upc_id.isna().sum()),
@@ -317,23 +367,31 @@ def main():
         for t, df, use, cols in ((pt, P, p_use, pcols), (ct, C, c_use, ccols)):
             report[t] = {"columns_written": use, "output_columns_not_in_table": [c for c in df.columns if c not in cols],
                          "table_columns_left_empty": [c for c in cols if c not in use and c != "id"]}
-        problems = required_problems(pt, P, p_use, pcols) + \
-            required_problems(ct, C, c_use, ccols, skip=("parent_id",) if link_numeric else ())
+        problems = (required_problems(pt, P, p_use, pcols) if len(P) else []) + \
+            (required_problems(ct, C, c_use, ccols, skip=("parent_id",) if link_numeric else ()) if len(C) else [])
         if problems:
             raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
 
         # ── parents ──
         p_upd = [c for c in LINE_UPDATE if c in pcols and (c == "current_status" or c in P.columns)]
-        cur.execute(sql.SQL("SELECT workbench_parent_id, id, is_deleted, {} FROM {} "
+        stored = (sql.SQL("NULLIF(metadata::text, '')::jsonb ->> 'source_last_update'") if "metadata" in pcols
+                  else sql.SQL("NULL"))
+        cur.execute(sql.SQL("SELECT workbench_parent_id, id, is_deleted, {}, {} FROM {} "
                             "WHERE workbench_parent_id IS NOT NULL").format(
-            sql.SQL(", ").join(map(sql.Identifier, p_upd)), tbl(schema, pt)))
-        db_p = {r[0]: {"id": r[1], "deleted": bool(r[2]), "vals": r[3:]} for r in cur.fetchall()}
+            stored, sql.SQL(", ").join(map(sql.Identifier, p_upd)), tbl(schema, pt)))
+        db_p = {r[0]: {"id": r[1], "deleted": bool(r[2]), "ts": r[3], "vals": r[4:]} for r in cur.fetchall()}
         active = sum(not v["deleted"] for v in db_p.values())
-        gone_p = [k for k, v in db_p.items() if not v["deleted"] and k not in today_p]
+        gone_p = [k for k, v in db_p.items() if not v["deleted"] and k not in today_p] if a.delete_missing else []
         new_p = P[~P["workbench_parent_id"].isin(db_p.keys())]
-        chg_p = [tuple([k] + [clean(x) for x in vals])
-                 for k, *vals in P[["workbench_parent_id"] + p_upd].itertuples(index=False, name=None)
-                 if k in db_p and (db_p[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db_p[k]["vals"])))]
+        p_ts = P["metadata"].map(stamp_of) if "metadata" in P else pd.Series(None, index=P.index)
+        chg_p, p_older = [], 0
+        for (k, *vals), s in zip(P[["workbench_parent_id"] + p_upd].itertuples(index=False, name=None), p_ts):
+            if k not in db_p or not (db_p[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db_p[k]["vals"]))):
+                continue
+            if newer(s, db_p[k]["ts"]):
+                chg_p.append(tuple([k] + [clean(x) for x in vals] + [s]))
+            else:
+                p_older += 1
 
         # ── children (of every parent of ours in the table, plus the new ones) ──
         ids = insert(cur, schema, pt, new_p, p_use, pcols, returning=True)
@@ -344,7 +402,7 @@ def main():
             tbl(schema, ct)), (links,))
         db_c = {r[0]: {"status": r[1], "deleted": bool(r[2])} for r in cur.fetchall()}
         c_active = sum(not v["deleted"] for v in db_c.values())
-        gone_c = [k for k, v in db_c.items() if not v["deleted"] and k not in today_c]
+        gone_c = [k for k, v in db_c.items() if not v["deleted"] and k not in today_c] if a.delete_missing else []
         if link_numeric:
             C = C.assign(parent_id=C["parent_id"].map(db_id))
         new_c = C[~C["child_id"].isin(db_c.keys())]
@@ -354,7 +412,8 @@ def main():
         # ── points (master_point also holds other sources: only our source_system rows are touched) ──
         mass, point_apply = [], None
         if not a.no_points:
-            mass, point_apply = sync_points(cur, schema, mt, read_workbench_table(src, "master_point"), max_share)
+            mass, point_apply = sync_points(cur, schema, mt, read_workbench_table(src, "master_point"), max_share,
+                                            a.delete_missing)
 
         # safety: a broken / partial dump must not mark half the table deleted
         mass = too_many(pt, len(gone_p), active, max_share) + too_many(ct, len(gone_c), c_active, max_share) + mass
@@ -365,8 +424,10 @@ def main():
         insert(cur, schema, ct, new_c, c_use, ccols)
         report.update({
             "parents_in_table_before": len(db_p), "parents_inserted": len(new_p),
-            "parents_status_updated": update_rows(cur, schema, pt, "workbench_parent_id", p_upd, chg_p, pcols),
+            "parents_status_updated": update_rows(cur, schema, pt, "workbench_parent_id", p_upd, chg_p, pcols,
+                                                  stamp="metadata"),
             "parents_updated_columns": p_upd,
+            "parents_not_updated_db_newer": p_older,
             "parents_marked_deleted": mark_deleted(cur, schema, pt, "workbench_parent_id", gone_p, pcols),
             "children_in_table_before": len(db_c), "children_inserted": len(new_c),
             "children_status_updated": update_rows(cur, schema, ct, "child_id", ["current_status"], chg_c, ccols),
@@ -393,11 +454,11 @@ def main():
     path = os.path.join("reports", f"dl_push_{datetime.now():%Y%m%d_%H%M%S}.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, default=str)
-    show = ["mode", "environment", "database", "parents_skipped_upc_not_in_master", "children_skipped_upc_not_in_master",
+    show = ["mode", "deletes", "environment", "database", "parents_skipped_upc_not_in_master", "children_skipped_upc_not_in_master",
             "child_parent_id", "parents_in_table_before", "parents_inserted", "parents_status_updated",
-            "parents_marked_deleted", "children_in_table_before", "children_inserted", "children_status_updated",
+            "parents_not_updated_db_newer", "parents_marked_deleted", "children_in_table_before", "children_inserted", "children_status_updated",
             "children_marked_deleted", "points_skipped_upc_not_in_master", "point_sources", "points_in_table_before",
-            "points_inserted", "points_updated", "points_marked_deleted", "result"]
+            "points_inserted", "points_updated", "points_not_updated_db_newer", "points_marked_deleted", "result"]
     print(json.dumps({k: report[k] for k in show if k in report}, indent=2, default=str))
     for t in (pt, ct, mt):
         if t in report and report[t]["output_columns_not_in_table"]:

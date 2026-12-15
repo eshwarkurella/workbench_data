@@ -109,6 +109,8 @@ Mapped: DL rows of `MATCH_SOURCES` (default `DASHCAM`; blank = every source) wit
   go to the child table, also those the DL does not have.
 - **point**: the vendor id is a workbench defect without children (`<vendor id>_<survey id>`).
 - **unmatched**: the vendor id is not in the workbench.
+- Only real Datalake defect ids (`defect_code` like `D/260909/0293`, `DEFECT_CODE_REGEX`) are mapped; test rows such
+  as `D/TEST/0001` are left out (`skipped_defect_code_not_real` in the summary).
 - **upc_not_in_master**: points and line parents whose UPC is not in `master_upc_project` (kind, upc, defect_code,
   defect_id, vendor_defect_id, source, defect_type, defect_status, workbench_id, children). They are also in
   master_point / master_line_dl with an empty UPC id; `dl_push.py` skips them until the UPC is added to the master.
@@ -193,7 +195,7 @@ ids, so map and push with the same environment.
 
 An old `.env` with only `MASTER_PATH=…/{env}/Latest/` still works for an environment without its own setting.
 
-## Push to DHMS Postgres (`dl_push.py`) - daily sync
+## Push to DHMS Postgres (`dl_push.py`) - daily upsert
 
 Syncs `master_line_dl`, `child_line_dl` and `master_point` from `<S3_ROOT>/dl_workbench_map/<env>/latest/` (or `--from <folder>`) into
 the active environment's database (`<ENV>_DB_*` in `.env`), comparing with the rows already in the database.
@@ -202,6 +204,7 @@ the active environment's database (`<ENV>_DB_*` in `.env`), comparing with the r
 python dl_push.py                    # dry run: everything inside a transaction, then rolled back
 python dl_push.py --apply            # write
 python dl_push.py --apply --no-points  # lines and children only
+python dl_push.py --apply --delete-missing  # old full sync: rows missing from the file are marked deleted
 ```
 
 - Keys: `master_line_dl.workbench_parent_id`, `child_line_dl.child_id`, `master_point.defect_code` (D/261206/0001).
@@ -210,12 +213,19 @@ python dl_push.py --apply --no-points  # lines and children only
   `defect_closed_date` and `atr_image` are compared and updated.
 - Lines and children are inserted with `is_breached = true`.
 - New (not in the table) -> inserted. Only parents whose UPC is in `master_upc_project`, and their children.
-- In the table, `current_status` changed -> status updated (`updated_at = now()`). A row marked deleted that is back
-  in the dump is un-deleted.
-- In the table, not in today's dump -> `is_deleted = true`, `deleted_at = now()` (soft delete); a gone parent's
-  children too. A row skipped only because its UPC is not in the master is not marked deleted.
-- Safety: if more than `MAX_DELETE_SHARE` (default 0.2) of the active rows would be marked deleted (e.g. a broken
-  dump), the run stops; rerun with `--allow-mass-delete` if it is right.
+- In the table, status changed (`current_status`, `defect_status`, `atr_status`, `defect_closed_date`) -> updated
+  (`updated_at = now()`). A row marked deleted that is back is un-deleted.
+- **Newer data wins**: the source's `last_update_date` (RMM) is kept as `source_last_update` in `metadata` (lines) /
+  `raw_payload` (points). A row is updated only when the incoming date is newer than the stored one
+  (`*_not_updated_db_newer` counts the others). A row without a stored date (loaded from the DL dump) takes any change;
+  undated data (DL dump) never overwrites a row that has a date.
+- In the table, not in today's file -> **left as it is** (upsert only). RMM stops sending a defect once it is Closed and
+  delivered, so a missing row does not mean deleted. A row skipped for its UPC is inserted on a later run, once the
+  UPC is in `master_upc_project`.
+- `--delete-missing` (only for a file that holds every defect): missing rows -> `is_deleted = true`,
+  `deleted_at = now()`; a gone parent's children too. Safety: if more than `MAX_DELETE_SHARE` (default 0.2) of the
+  active rows would be marked deleted, the run stops unless `--allow-mass-delete`.
+- An empty table in the output (e.g. an RMM batch without line parents) is skipped.
 - Only the columns the target table has (read from the database); `id` is left to the database. Columns empty in
   every row are not sent (DB default applies); a NOT NULL column without a value or default stops the run.
 - Child -> parent: a numeric / uuid `child_line_dl.parent_id` gets the parent's database `id`; a text one gets the
