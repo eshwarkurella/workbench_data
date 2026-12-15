@@ -120,7 +120,7 @@ its own workbench `defectType` (else the parent's). The DL `defect_type` stays i
 `dl_defect_type` (parents).
 
 Table schema: `sql/dl_workbench_map_tables.sql` (columns in the same order as the output files). Defect type and
-asset name are not columns. Ids come from `MASTER_PATH`: `master_defect_type` (DL `defect_type`, cleaned
+asset name are not columns. Ids come from the environment's masters folder (`<ENV>_MASTER_PATH`): `master_defect_type` (DL `defect_type`, cleaned
 (case / spaces / separators ignored), matched on `defect_name` -> `defect_type_id` = `asset_type_id` = `id`, asset name =
 `asset_type`; children take the parent's) and `master_upc_project` (DL `ucc`
 matched on `upc`, then `alternate_upcs` -> `nh_number`, `region_id`, `piu_id`, `state_id`, `contractor_id`, `ae_ie_id`,
@@ -146,8 +146,8 @@ The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them
 
 ## RMM input (`rmm_workbench_map.py`) - replaces the DL dump
 
-The client's DL dump is being replaced by the RMM defects pulled from the API (`datalake_rmm_defect.csv`, newest
-file under `RMM_DUMP_PATH`). `rmm_workbench_map.py` turns the RMM rows into the DL dump's columns and runs the same
+The client's DL dump is being replaced by the RMM defects pulled from the API (`datalake_rmm_defect.csv` in the
+environment's masters folder `<ENV>_MASTER_PATH`; `<ENV>_RMM_DUMP_PATH` reads it from elsewhere). `rmm_workbench_map.py` turns the RMM rows into the DL dump's columns and runs the same
 mapping, writing to the same `<S3_ROOT>/dl_workbench_map/<env>/` folder, so `dl_push.py` is unchanged. Run it instead
 of `dl_workbench_map.py` (not both: the last run wins `latest`).
 
@@ -180,9 +180,18 @@ python check_mapping.py --input dl --env dic_staging
 ## Environments (uat / staging / dic_staging / dic_prod)
 
 Set exactly one of `UAT` / `STAGING` / `DIC_STAGING` / `DIC_PROD` to `true` in `.env` (or pass `--env staging` for one
-run). It picks the masters (`{env}` in `MASTER_PATH`), the output folder `<S3_ROOT>/dl_workbench_map/<env>/` and, for
+run). It picks the masters folder (`<ENV>_MASTER_PATH`, see below), the output folder `<S3_ROOT>/dl_workbench_map/<env>/` and, for
 `dl_push.py`, the database `<ENV>_DB_HOST / _PORT / _NAME / _USER / _PASSWORD`. Each environment's masters have their own
 ids, so map and push with the same environment.
+
+| Environment | `<ENV>_MASTER_PATH` (masters and, for RMM, `datalake_rmm_defect.csv`) |
+|---|---|
+| uat | `s3://dhms-new-stgae/NSV/DHMS/uat/Latest/` |
+| staging | `s3://dhms-new-stgae/NSV/DHMS/Staging/Latest/` |
+| dic_staging | `s3://dhms-new-stgae/NSV/DHMS/DIC_Staging/Latest/` |
+| dic_prod | `s3://dhms-new-stgae/DHMS/DIC/PROD/Latest/` |
+
+An old `.env` with only `MASTER_PATH=…/{env}/Latest/` still works for an environment without its own setting.
 
 ## Push to DHMS Postgres (`dl_push.py`) - daily sync
 

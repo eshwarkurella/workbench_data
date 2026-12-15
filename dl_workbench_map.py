@@ -51,8 +51,21 @@ load_dotenv()
 
 OUT_DIR = "dl_workbench_map"
 ENVS = ["uat", "staging", "dic_staging", "dic_prod"]  # .env: UAT=true / STAGING=true / DIC_STAGING=true / DIC_PROD=true
-# folder name of each environment under MASTER_PATH ({env}); S3 is case-sensitive
+# old single-template setting MASTER_PATH ({env}): folder name of each environment; S3 is case-sensitive
 MASTER_DIRS = {"uat": "uat", "staging": "Staging", "dic_staging": "DIC_Staging", "dic_prod": "DIC_Prod"}
+
+
+def masters_path(envname, cli=None):
+    """Masters folder: --masters, else <ENV>_MASTER_PATH (e.g. DIC_PROD_MASTER_PATH), else MASTER_PATH with {env}."""
+    if cli:
+        return cli.strip()
+    return (os.getenv(f"{envname.upper()}_MASTER_PATH", "").strip()
+            or os.getenv("MASTER_PATH", "").strip().replace("{env}", MASTER_DIRS[envname]))
+
+
+def in_folder(folder, name):
+    sep = "/" if folder.startswith("s3://") else os.sep
+    return folder.rstrip("/\\") + sep + name
 
 
 def active_env(cli=None):
@@ -490,14 +503,16 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
 
 
 # ── main ─────────────────────────────────────────────────────────────────────────────────────────────────
-def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False):
-    """name / path_setting / to_dl: rmm_workbench_map.py reuses this with its own input, turned into DL columns."""
+def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False, in_masters=None):
+    """name / path_setting / to_dl: rmm_workbench_map.py reuses this with its own input, turned into DL columns.
+    in_masters: the input's file name in the environment's masters folder (RMM: datalake_rmm_defect.csv); then the
+    input is --input, else <ENV>_<path_setting>, else that file in the masters folder (not the global setting)."""
     ap = argparse.ArgumentParser(description=f"Map the {name} defects to workbench parent / child defects")
     ap.add_argument("--dl", "--input", dest="dl",
                     help=f"{name} file / prefix / glob (default: {path_setting} in .env)")
     ap.add_argument("--workbench", help="Folder with the workbench tables (default: WORKBENCH_PATH in .env)")
     ap.add_argument("--masters", help="Folder with master_defect_type.csv / master_upc_project.csv "
-                                      "(default: MASTER_PATH in .env)")
+                                      "(default: <ENV>_MASTER_PATH in .env)")
     ap.add_argument("--date", help="Output folder date YYYY-MM-DD (default: today, UTC)")
     ap.add_argument("--local", help="Write into this local folder instead of S3_ROOT (for testing)")
     ap.add_argument("--env", help=f"One of {ENVS} (default: the one set to true in .env)")
@@ -505,10 +520,17 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
     envname = active_env(a.env)
     print(f"  environment: {envname}")
 
-    dl_path = a.dl or os.getenv(path_setting, "").strip()
+    masters = masters_path(envname, a.masters)
+    env_setting = f"{envname.upper()}_{path_setting}"
+    if in_masters:
+        dl_path = a.dl or os.getenv(env_setting, "").strip() or (in_folder(masters, in_masters) if masters else "")
+        need = f"{envname.upper()}_MASTER_PATH (or {env_setting})"
+    else:
+        dl_path = a.dl or os.getenv(env_setting, "").strip() or os.getenv(path_setting, "").strip()
+        need = path_setting
     wb_path = a.workbench or os.getenv("WORKBENCH_PATH", "").strip()
     if not dl_path or not wb_path:
-        sys.exit(f"Set {path_setting} and WORKBENCH_PATH in .env (or pass --dl / --workbench).")
+        sys.exit(f"Set {need} and WORKBENCH_PATH in .env (or pass --input / --workbench).")
     vid_col = os.getenv("DL_VENDOR_ID_COLUMN", "").strip() or "vendor_defect_id"
     src_setting = os.getenv("MATCH_SOURCES")
     sources = tuple(s.strip() for s in (src_setting if src_setting is not None else "DASHCAM").split(",") if s.strip())
@@ -529,14 +551,12 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
     if vid_col not in dl.columns:
         sys.exit(f"Column {vid_col!r} not in the DL dump (set DL_VENDOR_ID_COLUMN). Columns: {list(dl.columns)}")
 
-    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip().replace("{env}", MASTER_DIRS[envname])
     mdt = mup = None
     if masters:
-        sep = "/" if masters.startswith("s3://") else os.sep
-        mdt = read_any(masters.rstrip("/\\") + sep + "master_defect_type.csv")
-        mup = read_any(masters.rstrip("/\\") + sep + "master_upc_project.csv")
+        mdt = read_any(in_folder(masters, "master_defect_type.csv"))
+        mup = read_any(in_folder(masters, "master_upc_project.csv"))
     else:
-        print("  MASTER_PATH not set: defect type and UPC ids left empty")
+        print(f"  {envname.upper()}_MASTER_PATH not set: defect type and UPC ids left empty")
 
     outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup, no_vid_points)
     summary = {"input": name, "environment": envname, "dl_file": dl_file, "workbench_path": wb_path, "master_path": masters,

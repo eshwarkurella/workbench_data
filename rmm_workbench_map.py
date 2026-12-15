@@ -5,7 +5,7 @@ then go through exactly the same mapping as dl_workbench_map.py (vendor defect i
 point, masters, outputs). The output goes to the same folder, <S3_ROOT>/dl_workbench_map/<env>/, so dl_push.py
 pushes it unchanged. Run this OR dl_workbench_map.py for an environment, not both (the last run wins `latest`).
 
-    python rmm_workbench_map.py                       # input: newest file under RMM_DUMP_PATH (.env)
+    python rmm_workbench_map.py                       # input: <ENV>_MASTER_PATH/datalake_rmm_defect.csv (.env)
     python rmm_workbench_map.py --env dic_staging     # another environment for this run
     python rmm_workbench_map.py --dl path/to/datalake_rmm_defect.csv --local out   # local test
 
@@ -93,4 +93,5 @@ def rmm_to_dl(r):
 
 
 if __name__ == "__main__":
-    dl_workbench_map.main(name="RMM", path_setting="RMM_DUMP_PATH", to_dl=rmm_to_dl, no_vid_points=True)
+    dl_workbench_map.main(name="RMM", path_setting="RMM_DUMP_PATH", to_dl=rmm_to_dl, no_vid_points=True,
+                          in_masters="datalake_rmm_defect.csv")

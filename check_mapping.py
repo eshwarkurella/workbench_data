@@ -91,7 +91,7 @@ def main():
     ap.add_argument("--out", help="Output folder (default: <S3_ROOT>/dl_workbench_map/<env>/latest)")
     ap.add_argument("--file", help="Input file (default: the one in the output's summary.json)")
     ap.add_argument("--workbench", help="Workbench folder (default: WORKBENCH_PATH)")
-    ap.add_argument("--masters", help="Masters folder (default: MASTER_PATH with {env})")
+    ap.add_argument("--masters", help="Masters folder (default: <ENV>_MASTER_PATH)")
     a = ap.parse_args()
     envname = m.active_env(a.env)
     out = a.out or os.getenv("S3_ROOT", "").rstrip("/") + f"/{m.OUT_DIR}/{envname}/latest"
@@ -99,7 +99,7 @@ def main():
     summary = read_json(out.rstrip("/\\") + sep + "summary.json")
     src_file = a.file or summary["dl_file"]
     wb = a.workbench or os.getenv("WORKBENCH_PATH", "").strip()
-    masters = (a.masters or os.getenv("MASTER_PATH", "")).strip().replace("{env}", m.MASTER_DIRS[envname])
+    masters = m.masters_path(envname, a.masters)
     print(f"  environment {envname}, output {out}\n  input {src_file}")
 
     # input, as the mapper sees it
