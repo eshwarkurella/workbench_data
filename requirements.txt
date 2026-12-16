@@ -3,3 +3,4 @@ python-dotenv>=1.0
 pandas>=2.0
 pyarrow>=14.0
 boto3>=1.28
+xlsxwriter>=3.1

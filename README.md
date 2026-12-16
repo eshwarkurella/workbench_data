@@ -179,6 +179,24 @@ python rmm_workbench_map.py && python check_mapping.py --input rmm     # map, th
 python check_mapping.py --input dl --env dic_staging
 ```
 
+## DL dump: today vs yesterday (`dl_dump_diff.py`)
+
+Compares the two newest DL dumps under `DL_DUMP_PATH` (by S3 LastModified), all sources, and writes an Excel to
+`<S3_ROOT>/dl_dump_diff/year=…/month=…/day=…/dl_dump_diff_<today>_vs_<yesterday>.xlsx` (+ `dl_dump_diff/latest/`).
+
+```
+python dl_dump_diff.py                                    # newest vs second newest
+python dl_dump_diff.py --today <file> --yesterday <file>  # two given files
+python dl_dump_diff.py --local out                        # to a local folder (test)
+```
+
+Per defect (`defect_code`; the same comparison on `defect_id` is in the summary to cross-check): **INSERT** (only
+today), **DELETE** (only yesterday), **UPDATE** (`defect_status` / `atr_status` / `defect_closed_date` changed),
+**UNCHANGED**. Sheets: **Summary** (files, CDC counts per key, per source, status changes, key check), **Changes**
+(INSERT / UPDATE / DELETE rows with the previous status values), **Snapshot** (every defect of both days with the CDC
+applied: today's record, or yesterday's for DELETE; split over more sheets above Excel's row limit). Link columns
+(image / photo / url …) are left out. The snapshot is also written as Parquet. Needs `xlsxwriter` (requirements.txt).
+
 ## Environments (uat / staging / dic_staging / dic_prod)
 
 Set exactly one of `UAT` / `STAGING` / `DIC_STAGING` / `DIC_PROD` to `true` in `.env` (or pass `--env staging` for one
