@@ -27,7 +27,6 @@ import io
 import os
 import re
 import sys
-import tempfile
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -157,13 +156,15 @@ def transitions(j, col, top=40):
 
 # ── excel ────────────────────────────────────────────────────────────────────────────────────────────────
 def write_excel(path, blocks, changes, snapshot):
+    """Write the workbook to path (a file or a BytesIO). xlsxwriter keeps its work files in memory, not in /tmp."""
     try:
         import xlsxwriter  # noqa: F401
         engine = "xlsxwriter"
     except ImportError:
         engine = "openpyxl"
     print(f"  writing Excel ({engine}): changes {len(changes):,} rows, snapshot {len(snapshot):,} rows")
-    with pd.ExcelWriter(path, engine=engine) as xw:
+    kw = {"engine_kwargs": {"options": {"in_memory": True}}} if engine == "xlsxwriter" else {}
+    with pd.ExcelWriter(path, engine=engine, **kw) as xw:
         row = 0
         for title, df in blocks:
             df.to_excel(xw, sheet_name="Summary", startrow=row + 1, index=False)
@@ -182,6 +183,18 @@ def write_excel(path, blocks, changes, snapshot):
                 ws.set_column(0, 30, 18)
                 if name != "Summary":
                     ws.freeze_panes(1, 0)
+
+
+def put_bytes(target, data, *parts):
+    """Upload bytes to the S3 target (or write them under the --local folder)."""
+    print(f"  uploading {parts[-1]} ({len(data) / 1e6:,.0f} MB)")
+    if hasattr(target, "s3"):
+        target.s3.put_object(Bucket=target.bucket, Key=target.key(*parts), Body=data)
+    else:
+        dst = target.path(*parts)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(data)
 
 
 # ── main ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -277,14 +290,16 @@ def main():
     today = datetime.now(timezone.utc).date()
     day_parts = (OUT_DIR, f"year={today.year}", f"month={today.month:02d}", f"day={today.day:02d}")
     name = f"dl_dump_diff_{t_mod:%Y%m%d}_vs_{y_mod:%Y%m%d}"
-    with tempfile.TemporaryDirectory() as tmp:
-        xlsx = os.path.join(tmp, name + ".xlsx")
-        write_excel(xlsx, blocks, changes, snap)
-        pq = os.path.join(tmp, name + "_snapshot.parquet")
-        snap.to_parquet(pq, index=False)
-        for f in (xlsx, pq):
-            target.upload(f, *day_parts, os.path.basename(f))
-        target.replace_folder(day_parts, (OUT_DIR, "latest"))
+    # built in memory and sent straight to S3 (nothing is written to the EC2 disk)
+    xlsx = io.BytesIO()
+    write_excel(xlsx, blocks, changes, snap)
+    put_bytes(target, xlsx.getvalue(), *day_parts, name + ".xlsx")
+    del xlsx
+    pq = io.BytesIO()
+    snap.to_parquet(pq, index=False)
+    put_bytes(target, pq.getvalue(), *day_parts, name + "_snapshot.parquet")
+    del pq
+    target.replace_folder(day_parts, (OUT_DIR, "latest"))
 
     c = cdc.set_index("cdc")["by defect_code"]
     print(f"\n  yesterday {int(c['yesterday (defects)']):,} defects, today {int(c['today (defects)']):,}")
