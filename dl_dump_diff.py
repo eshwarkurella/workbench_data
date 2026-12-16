@@ -23,6 +23,7 @@ Columns holding links (image / photo / url ...) are left out. A Parquet copy of 
 import argparse
 import fnmatch
 import glob
+import io
 import os
 import re
 import sys
@@ -70,18 +71,17 @@ def modified(path):
 def read_dump(path):
     """A dump as text columns (pyarrow strings: much less memory), names in snake_case, values trimmed."""
     print(f"  reading {path}")
-    with tempfile.TemporaryDirectory() as tmp:
-        local = path
-        if path.startswith("s3://"):
-            bucket, key = m._split(path)
-            local = os.path.join(tmp, os.path.basename(key))
-            m._s3().download_file(bucket, key, local)
-        if local.lower().endswith(".csv"):
-            df = pd.read_csv(local, dtype="string[pyarrow]", keep_default_na=False, na_values=[""])
-        elif local.lower().endswith(".parquet"):
-            df = pd.read_parquet(local).astype("string[pyarrow]")
-        else:
-            df = pd.read_excel(local, dtype=str).astype("string[pyarrow]")
+    src = path
+    if path.startswith("s3://"):  # streamed from S3: nothing is written to disk (the dumps are ~600 MB each)
+        bucket, key = m._split(path)
+        body = m._s3().get_object(Bucket=bucket, Key=key)["Body"]
+        src = body if path.lower().endswith(".csv") else io.BytesIO(body.read())
+    if path.lower().endswith(".csv"):
+        df = pd.read_csv(src, dtype="string[pyarrow]", keep_default_na=False, na_values=[""])
+    elif path.lower().endswith(".parquet"):
+        df = pd.read_parquet(src).astype("string[pyarrow]")
+    else:
+        df = pd.read_excel(src, dtype=str).astype("string[pyarrow]")
     df.columns = [re.sub(r"[^0-9a-z]+", "_", str(c).strip().lower()).strip("_") for c in df.columns]
     for c in df.columns:
         df[c] = df[c].str.strip().replace("", pd.NA)
