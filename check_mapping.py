@@ -115,6 +115,7 @@ def main():
     if sources:
         dl = dl[dl["source"].fillna("").str.upper().isin(sources)]
     dl = dl[m.real_code(dl["defect_code"])]  # the mapper leaves out test ids (D/TEST/...)
+    dl["ucc"] = dl["ucc"].map(m.fix_ucc)  # the mapper matches and pushes the UCC with its 11th character 9 -> 0
     has_vid = dl[vid].notna()
     if a.input == "dl":
         dl = dl[has_vid]

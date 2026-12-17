@@ -284,6 +284,13 @@ def _truthy(x):
     return str(x).strip().lower() in ("true", "t", "1", "yes", "y")
 
 
+def fix_ucc(u):
+    """UCC as the project master knows it: when the 11th character is 9 it becomes 0 (the rest is unchanged)."""
+    if isinstance(u, str) and len(u) >= 11 and u[10] == "9":
+        return u[:10] + "0" + u[11:]
+    return u
+
+
 def upc_table(mup):
     """{UPC key: master_upc_project row}: the upc column first, then alternate_upcs."""
     out = {}
@@ -336,6 +343,10 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     for c in dl_cols:
         v[c] = v[c].map(lambda x: (x.strip() or None) if isinstance(x, str) else x)
     v["_key"] = norm(v[vid_col]).where(v["_vid"], None)
+    # UCC: 11th character 9 -> 0; the converted value is matched with the master and pushed as upc,
+    # the UCC as received is kept in metadata / raw_payload as "ucc"
+    v["_ucc_in"] = v["ucc"]
+    v["ucc"] = v["ucc"].map(fix_ucc)
     wc = wc.copy()
     wd = wd.copy()
     wc["_key"] = norm(wc["vendor_defect_id"])
@@ -388,12 +399,12 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
     # upc_project_id: master_upc_project id of the UPC (empty = UPC not in the master; dl_push.py skips those)
     P["metadata"] = [jdump({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
-                                 "upc_project_id": u, "source_last_update": ts,
+                                 "upc_project_id": u, "ucc": ui, "source_last_update": ts,
                                  "workbench": parse_json(wd_data.get(w))})
-                     for t, c, a, da, u, w, ts in zip(par["defect_type"], par["defect_type_clean"],
-                                                      field(par["_t"], "asset_type"), par["asset_name"],
-                                                      field(par["_u"], "id"), par["workbench_parent_id"],
-                                                      par["_src_ts"])]
+                     for t, c, a, da, u, ui, w, ts in zip(par["defect_type"], par["defect_type_clean"],
+                                                          field(par["_t"], "asset_type"), par["asset_name"],
+                                                          field(par["_u"], "id"), par["_ucc_in"],
+                                                          par["workbench_parent_id"], par["_src_ts"])]
     for c in PARENT_DL_EXTRA:
         P[c] = par[c] if c in par else None
     P = P.rename(columns={"defect_id": "dl_defect_id"})
@@ -419,9 +430,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     C["defect_type_id"] = field(ct, "id")
     C["asset_type_id"] = field(ct, "id")
     C["metadata"] = [jdump({"defect_type": t, "wb_defect_type": w, "asset_name": a, "upc_project_id": u,
+                                 "ucc": ui,
                                  "workbench": {"created_by": cb, "created_at": ca, **parse_json(d)}})
-                     for t, w, a, u, cb, ca, d in zip(ctype, own, field(ct, "asset_type"), field(pu, "id"),
-                                                      ch.get("created_by"), ch.get("created_at"), ch["data"])]
+                     for t, w, a, u, ui, cb, ca, d in zip(ctype, own, field(ct, "asset_type"), field(pu, "id"),
+                                                          ch["parent_id"].map(pinfo["_ucc_in"]),
+                                                          ch.get("created_by"), ch.get("created_at"), ch["data"])]
     C["current_status"] = wbc.get("wb_status")
     C["is_breached"] = "true"
     C["parent_dl_defect_id"] = ch["parent_id"].map(pinfo["defect_id"])
@@ -464,8 +477,8 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         M["atr_image"] = pts["atr_image"]
     M["raw_payload"] = [
         jdump({"defect_type": r["_type"], "asset_name": (r["_t"] or {}).get("asset_type"),
-                    "source_last_update": r["_src_ts"],
-                    "dl": {c: r[c] for c in dl_cols},
+                    "ucc": r["_ucc_in"], "source_last_update": r["_src_ts"],
+                    "dl": {c: (r["_ucc_in"] if c == "ucc" else r[c]) for c in dl_cols},
                     "workbench": {"defect_id": r["workbench_defect_id"], "matched_via": r["matched_via"], **d}})
         for (_, r), d in zip(pts.iterrows(), pdata)
     ]
@@ -522,6 +535,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     NU = pd.concat([no_upc(pts, "point", "workbench_defect_id"), no_upc(par, "line parent", "workbench_parent_id")])
     NU["children"] = NU["workbench_id"].map(kids_n).where(NU["kind"] == "line parent")
     summary["upc_not_in_master_rows"] = int(len(NU))
+    summary["ucc_9_to_0_rows"] = int((v["ucc"] != v["_ucc_in"]).fillna(False).sum())
     out = {"master_point": M, "master_line_dl": P, "child_line_dl": C, "unmatched": U, "upc_not_in_master": NU}
     return {k: df.reset_index(drop=True) for k, df in out.items()}, summary
 
@@ -600,7 +614,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
     show = ["input", "environment", "dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
             "dl_rows_mapped", "master_line_dl", "child_line_dl", "children_from_workbench_only",
             "master_point", "master_point_without_vendor_id", "skipped_defect_code_not_real", "unmatched", "check_parents_points_unmatched", "defect_type_not_in_master",
-            "upc_not_in_master_rows", "upc_not_in_master"]
+            "ucc_9_to_0_rows", "upc_not_in_master_rows", "upc_not_in_master"]
     print(json.dumps({k: summary[k] for k in show}, indent=2))
     print(f"Formats {', '.join(FORMATS)}\n  written to {target.show(*day_parts)}\n  latest     {target.show(*latest)}")
 

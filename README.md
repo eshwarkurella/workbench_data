@@ -129,6 +129,10 @@ matched on `upc`, then `alternate_upcs` -> `nh_number`, `region_id`, `piu_id`, `
 `das_zone_id` only (dashcam; `nsv_zone_id` / `dams_zone_id` stay empty); `upc_id` = `id` on points). Children take the parent's UPC ids. Text values stay in `raw_payload` /
 `metadata`; misses are listed in `summary.json`.
 
+UCC rule (DL dump and RMM): when the 11th character of the UCC is `9` it becomes `0`, the rest unchanged. The converted
+value is matched with `master_upc_project` (no fallback to the original) and pushed as `upc`; the UCC as received is kept
+as `ucc` in `metadata` / `raw_payload`. `summary.json` counts the rows as `ucc_9_to_0_rows`.
+
 | file | one row per | filled |
 |---|---|---|
 | `master_point` | point | DL values as is (`upc` = DL `ucc`, chainages + `_m`), `defect_image` = workbench `imageUrl`; `raw_payload` = `{"defect_type", "asset_name", "dl": {DL row}, "workbench": {…}}` |
