@@ -21,8 +21,9 @@ RMM -> DL columns
     defect_photos (first link) -> defect_image, atr_details (first link) -> atr_image
     other RMM columns (id, defect_case_id, due_date, lane, side, ...) are kept with the row (points: raw_payload)
 When a datalake_defect_id appears more than once, the row with the latest last_update_date is used.
-Rows without a vendor id (payload.vendorDefectID empty) are not matched to the workbench: they go to master_point
-as they are (raw_payload.workbench.matched_via = 'no vendor id').
+Line or point is decided by the defect type, as in dl_workbench_map.py. Rows without a vendor id
+(payload.vendorDefectID empty): line types go to `unmatched` (not pushed), other types to master_point as they are
+(raw_payload.workbench.matched_via = 'no vendor id').
 """
 
 import ast
@@ -93,5 +94,5 @@ def rmm_to_dl(r):
 
 
 if __name__ == "__main__":
-    dl_workbench_map.main(name="RMM", path_setting="RMM_DUMP_PATH", to_dl=rmm_to_dl, no_vid_points=True,
+    dl_workbench_map.main(name="RMM", path_setting="RMM_DUMP_PATH", to_dl=rmm_to_dl,
                           in_masters="datalake_rmm_defect.csv")

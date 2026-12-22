@@ -101,14 +101,26 @@ python dl_workbench_map.py --local out     # output to a local folder
 python dl_workbench_map.py --dl data/defect_details_031226000_n.csv --workbench data --local out
 ```
 
-Mapped: DL rows of `MATCH_SOURCES` (default `DASHCAM`; blank = every source) with a non-blank
-`vendor_defect_id`. Ids are compared after trimming, uppercasing and removing a trailing `_<survey id>`.
+Mapped: every DL row of `MATCH_SOURCES` (default `DASHCAM`; blank = every source), any status. The defect type decides
+line or point (`LINE_TYPES` / `LINE_TYPES_CLEAN` in `dl_workbench_map.py`). Line types:
 
-- **line parent**: the vendor id is a workbench child's `vendor_defect_id` (the DL carries one child's id, not the
-  `PAR-…` id) or a `PAR-…` id, and that parent has children. The DL row is the parent; all children of that parent
-  go to the child table, also those the DL does not have.
-- **point**: the vendor id is a workbench defect without children (`<vendor id>_<survey id>`).
-- **unmatched**: the vendor id is not in the workbench.
+| line type | DL `defect_type` | or DL `defect_type_clean` |
+|---|---|---|
+| faded pavement marking | Pavement Marking Visibility | Pavement Marking_Faded/Non Visible |
+| faded kerb painting | Painting Issue Kerb | Kerb_Faded Painting |
+| shoulder vegetation growth | (sent as Other) | Shoulders_Vegetation Growth |
+| cracking | Cracking | Pavement_Cracking, Pavement_Alligator Cracking |
+
+Vendor ids are compared after trimming, uppercasing and removing a trailing `_<survey id>`.
+
+- **line parent**: a line type whose vendor id is a workbench child's `vendor_defect_id` (the DL carries one child's id,
+  not the `PAR-…` id) or a `PAR-…` id, and that parent has children (one is enough). The DL row is the parent; all
+  children of that parent go to the child table, also those the DL does not have.
+- **point**: every other type, with or without a vendor id. Workbench data is added when the vendor id matches
+  (`raw_payload.workbench.matched_via` says how, or `no vendor id` / `vendor id not in workbench`).
+- **unmatched**: line types without a workbench parent; not pushed for now. `reason`: `no vendor id`, `vendor id not in
+  workbench`, `workbench defect has no children`, `second DL row for an already matched parent`.
+- An `Other` row without `defect_type_clean` (every row without a vendor id) cannot be recognised as vegetation: point.
 - Only real Datalake defect ids (`defect_code` like `D/260909/0293`, `DEFECT_CODE_REGEX`) are mapped; test rows such
   as `D/TEST/0001` are left out (`skipped_defect_code_not_real` in the summary).
 - **upc_not_in_master**: points and line parents whose UPC is not in `master_upc_project` (kind, upc, defect_code,
@@ -138,13 +150,13 @@ as `ucc` in `metadata` / `raw_payload`. `summary.json` counts the rows as `ucc_9
 | `master_point` | point | DL values as is (`upc` = DL `ucc`, chainages + `_m`), `defect_image` = workbench `imageUrl`; `raw_payload` = `{"defect_type", "asset_name", "dl": {DL row}, "workbench": {…}}` |
 | `master_line_dl` | line parent | `upc`, `source_system`, `record_level` = PARENT, `current_status`; `workbench_parent_id`, `matched_via`, `child_count`, DL values (`dl_defect_id`, chainages, dates, …), `wb_` chainages / lat-lon / severity / image; `metadata` = `{"defect_type", "dl_defect_type", "defect_type_clean", "asset_name", "workbench": {…}}` |
 | `child_line_dl` | workbench child | `parent_id` = `master_line_dl.workbench_parent_id`, `child_id`, `record_level` = CHILD, `current_status` = workbench status; `parent_dl_defect_id`, `position`, `is_middle`, `is_dl_parent_row`, `wb_` chainages / lat-lon / severity / image; `metadata` = `{"defect_type", "wb_defect_type", "asset_name", "workbench": {…}}` |
-| `unmatched` | DL row not found | DL columns, `reason` |
+| `unmatched` | line-type DL row without a workbench parent | DL columns, `reason` |
 | `summary.json` | | counts |
 
-On the 03-12-2026 dump (DASHCAM): 4,816 rows with a vendor id -> 1,736 line parents with 1,910 children (174 from
-the workbench only), 2,197 points, 883 unmatched. With `MATCH_SOURCES=` blank: 5,574 rows -> 2,039 / 2,291 / 2,650 / 885.
+On the 03-12-2026 dump (DASHCAM): 117,511 rows -> 1,736 line parents with 1,910 children (174 from the workbench only),
+74,870 points, 40,905 unmatched line-type rows (40,591 without a vendor id).
 
-Still to do: final child table schema; rows without a vendor id (pass-through); the "Other" -> clean
+Still to do: final child table schema; line types without a vendor id; the "Other" -> clean
 (defect type, asset name) map.
 
 The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
@@ -164,8 +176,8 @@ python rmm_workbench_map.py --env dic_staging
 
 - `datalake_defect_id` (D/261206/0001) = the DL dump's `defect_code`; `payload.vendorDefectID` = `vendor_defect_id`.
 - One row per `datalake_defect_id` (latest `last_update_date`). `source` upper-cased (Dashcam = DASHCAM).
-- Rows without a vendor id (`payload.vendorDefectID` empty) are not matched: they go to `master_point` as they are
-  (`raw_payload.workbench.matched_via` = `no vendor id`).
+- Line or point by defect type, as for the DL dump. Rows without a vendor id (`payload.vendorDefectID` empty): line types go
+  to `unmatched`, other types to `master_point` (`raw_payload.workbench.matched_via` = `no vendor id`).
 - Points are synced on `defect_code`, lines on `workbench_parent_id`, children on `child_id`: the same in both inputs,
   so switching from the DL dump to RMM updates the rows already pushed instead of inserting them again.
 
@@ -173,8 +185,8 @@ python rmm_workbench_map.py --env dic_staging
 
 Reads the mapping output, the input file it used (from `summary.json`), the workbench and the masters, and checks row by
 row: every input defect is in exactly one place (parent / point / unmatched); a parent's vendor id really is one of its
-workbench children; a point's vendor id really is a workbench defect without children; unmatched really are not in the
-workbench; each parent has exactly its workbench children; status / UPC / dates / chainages / lat-long / source equal
+workbench children; parents are line types only and points never are; a point's workbench defect really is its vendor
+id's; the reason of every unmatched row is true; each parent has exactly its workbench children; status / UPC / dates / chainages / lat-long / source equal
 the input; defect type / UPC / PIU / state ids equal the masters. Prints PASS / FAIL per check with examples and a few
 sample rows; exit code 1 on a failure. Reads only.
 

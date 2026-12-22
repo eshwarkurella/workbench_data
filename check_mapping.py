@@ -4,10 +4,11 @@ Reads the output of rmm_workbench_map.py / dl_workbench_map.py (<S3_ROOT>/dl_wor
 input file it used (summary.json), the workbench tables and the masters, and checks row by row:
 
   coverage    every input row of our source is in exactly one place: parent, point or unmatched
+  type        parents and unmatched are line types only, points are never a line type
   match       parent: the input vendor id IS one of the workbench parent's children (or the parent id)
-              point:  the input vendor id IS the workbench defect id, and that defect has no children
-              unmatched: the vendor id is really not in the workbench
-              no vendor id (RMM): point, no workbench defect
+              point:  the workbench defect, when there is one, IS the input vendor id's; without one, the vendor id
+              is empty or really not in the workbench
+              unmatched: the reason is true (no vendor id / not in the workbench / no children there)
   children    child_line_dl has every workbench child of every parent, no others, parent_id right
   values      status, UPC, dates, chainages, lat / long, source = the input row's values
   masters     defect_type_id / upc_id / piu_id / state_id = the master row of the input's defect type / UPC
@@ -117,10 +118,7 @@ def main():
     dl = dl[m.real_code(dl["defect_code"])]  # the mapper leaves out test ids (D/TEST/...)
     dl["ucc"] = dl["ucc"].map(m.fix_ucc)  # the mapper matches and pushes the UCC with its 11th character 9 -> 0
     has_vid = dl[vid].notna()
-    if a.input == "dl":
-        dl = dl[has_vid]
-        has_vid = has_vid[dl.index]
-    dl = dl.assign(_vid=has_vid, _key=m.norm(dl[vid]).where(has_vid, None))
+    dl = dl.assign(_vid=has_vid, _line=m.is_line_type(dl), _key=m.norm(dl[vid]).where(has_vid, None))
     code_rows = dl.groupby("defect_code").size()
 
     wd = m.read_workbench_table(wb, "public.workbench_defects")
@@ -149,6 +147,11 @@ def main():
     ck.add("coverage: rows out = rows in, per defect_code", rows_placed == code_rows,
            pd.DataFrame({"defect_code": code_rows.index, "in": code_rows.values, "out": rows_placed.values}))
 
+    # ── line or point by defect type ──
+    for t, df, line in (("parent", P, True), ("unmatched", U, True), ("point", M, False)):
+        ck.add(f"type: every {t} is a {'line' if line else 'point'} type", df["defect_code"].map(by_code["_line"]) == line,
+               df[["defect_code"]].assign(defect_type=df["defect_code"].map(by_code["defect_type"])))
+
     # ── match: parents ──
     pk = P["defect_code"].map(by_code["_key"])
     ok = [k in child_keys.get(p, set()) or k == wd_key.get(p) for k, p in zip(pk, P["workbench_parent_id"])]
@@ -163,21 +166,35 @@ def main():
     via = raw.map(lambda r: (r.get("workbench") or {}).get("matched_via"))
     mk = M["defect_code"].map(by_code["_key"])
     mv = M["defect_code"].map(by_code["_vid"])
-    # an empty workbench id can come back as None or NaN
-    ok = [(txt(w) in ("", "nan") and not v) if via_ == "no vendor id" else (bool(v) and k == wd_key.get(w) and w not in kids.index)
-          for w, k, v, via_ in zip(wid, mk, mv, via)]
-    ck.add("point: vendor id = workbench defect without children (or none)", pd.Series(ok),
+    all_keys = set(m.norm(wc["vendor_defect_id"]).dropna()) | set(wd_key.values())
+
+    def point_ok(w, k, v, via_):
+        none = txt(w) in ("", "nan")  # an empty workbench id can come back as None or NaN
+        if via_ == "no vendor id":
+            return none and not v
+        if via_ == "vendor id not in workbench":
+            return none and bool(v) and k not in all_keys
+        if via_ == "workbench parent":
+            return k in child_keys.get(w, set()) or k == wd_key.get(w)
+        return bool(v) and k == wd_key.get(w) and w not in kids.index
+
+    ck.add("point: workbench defect = the vendor id's (or none)", pd.Series([point_ok(*x) for x in zip(wid, mk, mv, via)]),
            pd.DataFrame({"defect_code": M["defect_code"], "vendor_id": mk, "workbench_defect_id": wid, "via": via}))
     ck.add("point: 'no vendor id' only for rows without one", pd.Series([(x == "no vendor id") == (not v)
                                                                         for x, v in zip(via, mv)]),
            pd.DataFrame({"defect_code": M["defect_code"], "via": via}))
 
     # ── match: unmatched really not in the workbench ──
-    all_keys = set(m.norm(wc["vendor_defect_id"]).dropna()) | set(wd_key.values())
     uk = U["defect_code"].map(by_code["_key"])
-    first = U["reason"].fillna("") != "second DL row for an already matched parent"
-    ck.add("unmatched: vendor id not in the workbench", pd.Series([not f or k not in all_keys for k, f in zip(uk, first)]),
-           pd.DataFrame({"defect_code": U["defect_code"], "vendor_id": uk}))
+    uv = U["defect_code"].map(by_code["_vid"])
+    first = U["reason"] == "vendor id not in workbench"
+    no_kid_keys = {k for i, k in wd_key.items() if i not in kids.index}
+    truth = {"no vendor id": lambda k, v: not v,
+             "vendor id not in workbench": lambda k, v: bool(v) and k not in all_keys,
+             "workbench defect has no children": lambda k, v: k in no_kid_keys,
+             "second DL row for an already matched parent": lambda k, v: k in all_keys}
+    ck.add("unmatched: the reason is true", pd.Series([truth[r](k, v) for r, k, v in zip(U["reason"], uk, uv)]),
+           pd.DataFrame({"defect_code": U["defect_code"], "vendor_id": uk, "reason": U["reason"]}))
 
     # ── children ──
     got = C.groupby("parent_id")["child_id"].apply(set)

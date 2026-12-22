@@ -5,15 +5,17 @@ Inputs (.env, local or s3://):
                         e.g. s3://nhai-dhms-uat/data-lake-dump/Clean_RM_Dump/defect_details
     WORKBENCH_PATH      folder with public.workbench_defects and public.workbench_defect_children
                         (.parquet preferred, else .csv), i.e. the latest/<db>/ folder of export_to_s3.py
-    MATCH_SOURCES       DL sources to map (default DASHCAM); blank = every row with a vendor id
+    MATCH_SOURCES       DL sources to map (default DASHCAM); blank = every source
 
-Only DL rows of MATCH_SOURCES with a non-blank vendor_defect_id are mapped. The vendor id is compared after
-trimming, uppercasing and removing a trailing _<survey id>:
-    line parent  the vendor id is a workbench PAR-… id, or the vendor_defect_id of a workbench child
-                 (the DL carries one child's id), and that parent has children. The DL row is the parent;
-                 every workbench child of that parent goes to the child table, also those the DL lacks.
-    point        the vendor id is a workbench defect without children.
-    unmatched    the vendor id is not in the workbench.
+Every DL row of MATCH_SOURCES (any status) is mapped. The defect type decides line or point (is_line_type):
+faded pavement marking, faded kerb painting, shoulder vegetation growth and cracking are line defects, all others
+are points. The vendor id is compared after trimming, uppercasing and removing a trailing _<survey id>:
+    line parent  a line type whose vendor id is a workbench PAR-… id, or the vendor_defect_id of a workbench child
+                 (the DL carries one child's id), and that parent has children (one is enough). The DL row is the
+                 parent; every workbench child of that parent goes to the child table, also those the DL lacks.
+    point        every other type, with or without a vendor id; workbench data is added when the vendor id matches.
+    unmatched    line types that cannot be linked to a workbench parent (no vendor id, not in the workbench, ...);
+                 not pushed, the reason column says why.
     upc_not_in_master   points and line parents whose UPC is not in master_upc_project (dl_push.py skips them).
 
 Output, under S3_ROOT (or --local folder), in <root>/dl_workbench_map/<env>/year=…/month=…/day=…/ and …/<env>/latest/
@@ -23,7 +25,7 @@ Output, under S3_ROOT (or --local folder), in <root>/dl_workbench_map/<env>/year
     master_line_dl        master_line_dl columns + extra columns (DL and wb_* workbench values)
     child_line_dl  one row per workbench child; parent_id = workbench parent id (PAR-…), which is
                           workbench_parent_id in master_line_dl
-    unmatched             DL rows whose vendor id is not in the workbench
+    unmatched             line-type DL rows without a workbench parent (not pushed), with the reason
     summary.json
 
 Usage:
@@ -324,17 +326,28 @@ def field(rows, col):
     return rows.map(lambda r: (r or {}).get(col))
 
 
+# ── line or point ────────────────────────────────────────────────────────────────────────────────────────
+# line defects, compared with key() (case / spaces / separators ignored); every other type is a point.
+# defect_type_clean is needed for the types the DL sends as "Other", and is only filled on rows with a vendor id
+LINE_TYPES = {"pavementmarkingvisibility", "paintingissuekerb", "cracking"}
+LINE_TYPES_CLEAN = {"pavementmarkingfadednonvisible", "kerbfadedpainting", "shouldersvegetationgrowth",
+                    "pavementcracking", "pavementalligatorcracking"}
+
+
+def is_line_type(df):
+    return df["defect_type"].map(key).isin(LINE_TYPES) | df["defect_type_clean"].map(key).isin(LINE_TYPES_CLEAN)
+
+
 # ── mapping ──────────────────────────────────────────────────────────────────────────────────────────────
-def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None, no_vid_points=False):
-    """Returns ({output name: DataFrame}, summary).
-    no_vid_points: rows without a vendor id go to master_point (matched_via 'no vendor id') instead of being left out."""
+def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None):
+    """Returns ({output name: DataFrame}, summary)."""
     dl_cols = list(dl.columns)
     has_vid = dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")
     in_src = dl["source"].fillna("").str.strip().str.upper().isin({s.upper() for s in sources}) if sources \
         else pd.Series(True, index=dl.index)
     ok_code = real_code(dl["defect_code"]) if "defect_code" in dl else pd.Series(True, index=dl.index)
-    bad_code = dl[(has_vid | no_vid_points) & in_src & ~ok_code]
-    v = dl[(has_vid | no_vid_points) & in_src & ok_code].copy()
+    bad_code = dl[in_src & ~ok_code]
+    v = dl[in_src & ok_code].copy()
     v["_vid"] = has_vid[v.index]
     # source's last update (RMM last_update_date; the DL dump has none): stored in metadata / raw_payload as
     # source_last_update, so dl_push.py only overwrites a row with newer data
@@ -342,6 +355,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     # trim leading / trailing spaces in every DL text value (e.g. "Other      " -> "Other"); blank -> None
     for c in dl_cols:
         v[c] = v[c].map(lambda x: (x.strip() or None) if isinstance(x, str) else x)
+    v["_line"] = is_line_type(v)
     v["_key"] = norm(v[vid_col]).where(v["_vid"], None)
     # UCC: 11th character 9 -> 0; the converted value is matched with the master and pushed as upc,
     # the UCC as received is kept in metadata / raw_payload as "ucc"
@@ -372,7 +386,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     v["_u"] = v["ucc"].map(lambda u: upcs.get(key(u)))
 
     # ---- line parents: one DL row per workbench parent ----
-    par = v[v["workbench_parent_id"].notna()]
+    par = v[v["_line"] & v["workbench_parent_id"].notna()]
     par = par[~par["workbench_parent_id"].duplicated(keep="first")].copy()
 
     # ---- children: every workbench child of those parents ----
@@ -447,14 +461,16 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     C["_pos"] = pd.to_numeric(C["position"], errors="coerce")
     C = C.sort_values(["parent_id", "_pos", "child_id"]).drop(columns="_pos")
 
-    # ---- points: workbench defect without children ----
-    rest = v[v["workbench_parent_id"].isna()].copy()
+    # ---- points: every type that is not a line type ----
+    pts = v[~v["_line"]].copy()
     no_kids = wd[~wd["defect_id"].isin(kids_n.index)]
-    rest["workbench_defect_id"] = rest["_key"].map(dict(zip(no_kids["_key"], no_kids["defect_id"]))) \
-        .where(rest["_vid"], None)
-    pts = rest[rest["workbench_defect_id"].notna() | ~rest["_vid"]].copy()
-    exact = pts[vid_col].str.strip().str.upper() == pts["workbench_defect_id"].str.upper()
+    single = pts["_key"].map(dict(zip(no_kids["_key"], no_kids["defect_id"]))).where(pts["_vid"], None)
+    pts["workbench_defect_id"] = single.fillna(pts["workbench_parent_id"])
+    up = lambda c: pts[c].map(lambda x: x.strip().upper() if isinstance(x, str) else None)  # .str fails on an all-empty column
+    exact = up(vid_col) == up("workbench_defect_id")
     pts["matched_via"] = exact.map({True: "exact", False: "without _<survey id>"})
+    pts.loc[single.isna() & pts["workbench_defect_id"].notna(), "matched_via"] = "workbench parent"
+    pts.loc[pts["workbench_defect_id"].isna(), "matched_via"] = "vendor id not in workbench"
     pts.loc[~pts["_vid"], "matched_via"] = "no vendor id"
     pdata = pts["workbench_defect_id"].map(wd_data).map(parse_json)
 
@@ -483,21 +499,24 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         for (_, r), d in zip(pts.iterrows(), pdata)
     ]
 
-    # ---- unmatched ----
+    # ---- unmatched: line types we cannot link to a workbench parent ----
     um = v[~v.index.isin(par.index) & ~v.index.isin(pts.index)].copy()
     um["reason"] = "vendor id not in workbench"
+    um.loc[um["_key"].isin(no_kids["_key"].dropna()), "reason"] = "workbench defect has no children"
+    um.loc[~um["_vid"], "reason"] = "no vendor id"
     um.loc[um["workbench_parent_id"].notna(), "reason"] = "second DL row for an already matched parent"
     U = um[dl_cols + ["reason"]]
 
     by_src = lambda s: s.fillna("<blank>").value_counts().to_dict()
     summary = {
         "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "match_sources": list(sources) if sources else "all (vendor id not blank)",
+        "match_sources": list(sources) if sources else "all",
         "dl_rows": int(len(dl)),
         "dl_rows_with_vendor_id": int(has_vid.sum()),
         "dl_rows_with_vendor_id_other_sources_skipped": int((has_vid & ~in_src).sum()),
-        "rows_without_vendor_id": "pushed as points" if no_vid_points else "left out",
         "dl_rows_mapped": int(len(v)),
+        "line_type_rows": int(v["_line"].sum()),
+        "point_type_rows": int((~v["_line"]).sum()),
         "master_line_dl": int(len(P)),
         "master_line_dl_by_source": by_src(P["source_system"]),
         "child_line_dl": int(len(C)),
@@ -507,6 +526,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "master_point": int(len(M)),
         "master_point_by_source": by_src(M["source_system"]),
         "master_point_without_vendor_id": int((~pts["_vid"]).sum()),
+        "master_point_by_match": by_src(pts["matched_via"]),
         "skipped_defect_code_not_real": int(len(bad_code)),
         "skipped_defect_code_examples": bad_code["defect_code"].dropna().astype(str).head(5).tolist()
         if "defect_code" in bad_code else [],
@@ -541,7 +561,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
 
 
 # ── main ─────────────────────────────────────────────────────────────────────────────────────────────────
-def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False, in_masters=None):
+def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     """name / path_setting / to_dl: rmm_workbench_map.py reuses this with its own input, turned into DL columns.
     in_masters: the input's file name in the environment's masters folder (RMM: datalake_rmm_defect.csv); then the
     input is --input, else <ENV>_<path_setting>, else that file in the masters folder (not the global setting)."""
@@ -596,7 +616,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
     else:
         print(f"  {envname.upper()}_MASTER_PATH not set: defect type and UPC ids left empty")
 
-    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup, no_vid_points)
+    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup)
     summary = {"input": name, "environment": envname, "dl_file": dl_file, "workbench_path": wb_path, "master_path": masters,
                **summary}
 
@@ -612,8 +632,9 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, no_vid_points=False
     target.replace_folder(day_parts, latest)
 
     show = ["input", "environment", "dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
-            "dl_rows_mapped", "master_line_dl", "child_line_dl", "children_from_workbench_only",
-            "master_point", "master_point_without_vendor_id", "skipped_defect_code_not_real", "unmatched", "check_parents_points_unmatched", "defect_type_not_in_master",
+            "dl_rows_mapped", "line_type_rows", "point_type_rows", "master_line_dl", "child_line_dl", "children_from_workbench_only",
+            "master_point", "master_point_by_match", "skipped_defect_code_not_real", "unmatched", "unmatched_by_reason",
+            "check_parents_points_unmatched", "defect_type_not_in_master",
             "ucc_9_to_0_rows", "upc_not_in_master_rows", "upc_not_in_master"]
     print(json.dumps({k: summary[k] for k in show}, indent=2))
     print(f"Formats {', '.join(FORMATS)}\n  written to {target.show(*day_parts)}\n  latest     {target.show(*latest)}")
