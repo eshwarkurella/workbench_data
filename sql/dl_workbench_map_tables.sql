@@ -36,6 +36,7 @@ CREATE TABLE master_point (
     ro_id               bigint,
     asset_type_id       bigint,  -- filled later from the DB
     survey_vendor_id    bigint,
+    survey_date         text,  -- = the DL defect_raised_date
     is_deleted          boolean DEFAULT false,
     deleted_at          timestamptz
 );
@@ -101,6 +102,7 @@ CREATE TABLE master_line_dl (
     defect_closed_date              text,
     atr_status                      text,
     defect_status                   text,
+    survey_date                     text,  -- = the DL defect_raised_date
     wb_start_chainage               text,  -- workbench values, e.g. '49+266'
     wb_end_chainage                 text,
     wb_start_lat                    numeric(12, 8),
@@ -160,6 +162,7 @@ CREATE TABLE child_line_dl (
     child_vendor_defect_id          text,
     is_dl_parent_row                boolean,  -- the child the DL parent row stands for
     survey_id                       text,
+    survey_date                     text,  -- the parent's survey_date
     wb_start_chainage               text,
     wb_end_chainage                 text,
     wb_start_lat                    numeric(12, 8),

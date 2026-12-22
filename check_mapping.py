@@ -38,9 +38,10 @@ load_dotenv()
 VALUE_COLS = {  # output column -> input (DL) column
     "master_point": {"defect_status": "defect_status", "upc": "ucc", "latitude": "latitude",
                      "longitude": "longitude", "start_chainage": "start_chainage", "end_chainage": "end_chainage",
-                     "defect_raised_date": "defect_raised_date", "defect_closed_date": "defect_closed_date",
+                     "defect_raised_date": "defect_raised_date", "survey_date": "defect_raised_date",
+                     "defect_closed_date": "defect_closed_date",
                      "atr_status": "atr_status", "source_system": "source"},
-    "master_line_dl": {"current_status": "defect_status", "upc": "ucc", "source_system": "source",
+    "master_line_dl": {"current_status": "defect_status", "survey_date": "defect_raised_date", "upc": "ucc", "source_system": "source",
                        "start_chainage": "start_chainage",
                        "end_chainage": "end_chainage", "latitude": "latitude", "longitude": "longitude"},
 }
@@ -207,6 +208,10 @@ def main():
     pid = dict(zip(wc["child_id"], wc["parent_id"]))
     ck.add("children: parent_id = the child's workbench parent", C["child_id"].map(pid) == C["parent_id"],
            C[["child_id", "parent_id"]])
+
+    psd = dict(zip(P["workbench_parent_id"], P["survey_date"]))
+    ck.add("children: survey_date = the parent's", pd.Series([txt(x) == txt(psd.get(p)) for x, p in zip(C["survey_date"], C["parent_id"])]),
+           C[["child_id", "parent_id", "survey_date"]])
 
     # ── values ──
     for t, df in (("master_point", M), ("master_line_dl", P)):

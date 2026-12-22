@@ -444,6 +444,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     for c in PARENT_DL_EXTRA:
         P[c] = par[c] if c in par else None
     P = P.rename(columns={"defect_id": "dl_defect_id"})
+    P["survey_date"] = par["defect_raised_date"]  # survey date = the DL's defect raised date (all three tables)
     P = pd.concat([P, wb_columns(par["workbench_parent_id"].map(wd_data))], axis=1)
 
     # child_line_dl
@@ -479,6 +480,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     C["child_vendor_defect_id"] = ch["vendor_defect_id"]
     C["is_dl_parent_row"] = (ch["child_dl_defect_id"] == C["parent_dl_defect_id"]).fillna(False)
     C["survey_id"] = ch["child_id"].str.extract(rf"_({SURVEY_ID})$")[0]
+    C["survey_date"] = ch["parent_id"].map(pinfo["defect_raised_date"])  # the parent's
     C = pd.concat([C, wbc], axis=1)
     C["_pos"] = pd.to_numeric(C["position"], errors="coerce")
     C = C.sort_values(["parent_id", "_pos", "child_id"]).drop(columns="_pos")
@@ -501,6 +503,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
               "end_chainage", "start_chainage_m", "end_chainage_m", "defect_raised_date", "defect_closed_date",
               "atr_status", "defect_status"]:
         M[c] = pts[c]
+    M["survey_date"] = pts["defect_raised_date"]
     M["source_system"] = pts["source"]
     M["upc"] = pts["ucc"]
     M["upc_id"] = field(pts["_u"], "id")
