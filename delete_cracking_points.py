@@ -1,8 +1,9 @@
 """Mark the cracking defects in master_point as deleted (is_deleted = true), for every source.
 
 Cracking is a line type, so it does not belong in master_point. Soft delete only: the rows stay in the table.
-A row is cracking when its defect type (defect_type_id in master_defect_type, or the type kept in raw_payload) is
-one of CRACKING. Other types with "crack" in the name are listed, not changed.
+Only the defect type named exactly "Cracking" (upper / lower case and outer spaces ignored): the name of its
+defect_type_id in master_defect_type, or raw_payload.defect_type when the row has no defect_type_id. Other types, e.g.
+"Crack on Rigid Pavement" or "Pavement Cracking", are not touched.
 
     python delete_cracking_points.py             # dry run: shows the counts, changes nothing
     python delete_cracking_points.py --apply     # commit
@@ -22,7 +23,7 @@ from psycopg2 import sql
 import dl_workbench_map as m
 from dl_push import connect, env, table_columns, tbl
 
-CRACKING = {"cracking", "pavementcracking", "pavementalligatorcracking"}  # compared with m.key()
+TYPE = "cracking"
 
 
 def main():
@@ -37,35 +38,25 @@ def main():
     if not masters:
         raise SystemExit(f"Set {envname.upper()}_MASTER_PATH in .env (master_defect_type.csv is needed).")
     mdt = m.read_any(m.in_folder(masters, "master_defect_type.csv"))
-    crack_types = {str(i): n for i, n in zip(mdt["id"], mdt["defect_name"]) if "crack" in m.key(n)}
+    ids = [str(i) for i, n in zip(mdt["id"], mdt["defect_name"]) if str(n).strip().lower() == TYPE]
+    if not ids:
+        raise SystemExit("No defect type named exactly 'Cracking' in master_defect_type.csv.")
 
     conn, db = connect(envname)
     try:
         cur = conn.cursor()
         cols = table_columns(cur, schema, t)
-        raw = "raw_payload::jsonb" if cols.get("raw_payload", {}).get("type") in ("json", "jsonb") else "NULL::jsonb"
+        raw = "raw_payload::jsonb ->> 'defect_type'" if cols.get("raw_payload", {}).get("type") in ("json", "jsonb") else "NULL"
         cur.execute(sql.SQL(
-            "SELECT id::text, defect_code, source_system, type_id, type_raw, type_clean FROM ("
-            "SELECT id, defect_code, source_system, defect_type_id::text AS type_id, "
-            f"{raw} ->> 'defect_type' AS type_raw, {raw} -> 'dl' ->> 'defect_type_clean' AS type_clean "
-            "FROM {} WHERE is_deleted IS NOT TRUE) x "
-            "WHERE type_id = ANY(%s) OR strpos(lower(concat(type_raw, ' ', type_clean)), 'crack') > 0"
-        ).format(tbl(schema, t)), (list(crack_types),))
-
-        hit, other = [], Counter()
-        for id_, code, source, type_id, type_raw, type_clean in cur.fetchall():
-            names = [n for n in (crack_types.get(type_id), type_raw, type_clean) if n]
-            if any(m.key(n) in CRACKING for n in names):
-                hit.append((id_, code, source or "<blank>"))
-            else:
-                other[" / ".join(dict.fromkeys(names))] += 1
+            "SELECT id::text, defect_code, source_system FROM {} WHERE is_deleted IS NOT TRUE AND "
+            f"(defect_type_id::text = ANY(%s) OR (defect_type_id IS NULL AND lower(trim({raw})) = %s))"
+        ).format(tbl(schema, t)), (ids, TYPE))
+        hit = [(i, code, source or "<blank>") for i, code, source in cur.fetchall()]
 
         print(f"\n  environment {envname}, database {db}, table {schema}.{t}")
-        print(f"  cracking points to mark deleted: {len(hit):,}")
+        print(f"  points of type 'Cracking' to mark deleted: {len(hit):,}")
         for s, n in Counter(h[2] for h in hit).most_common():
             print(f"    {s:<15} {n:>8,}")
-        for n, k in other.most_common():
-            print(f"  not touched (another type with 'crack' in the name): {n}: {k:,}")
 
         sets = "is_deleted = true, deleted_at = now()" + (", updated_at = now()" if "updated_at" in cols else "")
         cur.execute(sql.SQL("UPDATE {} SET " + sets + " WHERE id::text = ANY(%s) AND is_deleted IS NOT TRUE").format(
