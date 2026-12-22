@@ -111,13 +111,13 @@ Which rows are mapped (any status) is set in `.env`; the same setting is used fo
 Do not combine a changed `ROW_FILTER` with `dl_push.py --delete-missing`: rows the new filter leaves out count as missing.
 
 The defect type decides
-line or point (`LINE_TYPES` / `LINE_TYPES_CLEAN` in `dl_workbench_map.py`). Line types:
+line or point (`LINE_TYPES` in `dl_workbench_map.py`; each name counts in either column). Line types:
 
 | line type | DL `defect_type` | or DL `defect_type_clean` |
 |---|---|---|
 | faded pavement marking | Pavement Marking Visibility | Pavement Marking_Faded/Non Visible |
 | faded kerb painting | Painting Issue Kerb | Kerb_Faded Painting |
-| shoulder vegetation growth | (sent as Other) | Shoulders_Vegetation Growth |
+| shoulder vegetation growth | Shoulders Vegetation Growth (older dumps: Other) | Shoulders_Vegetation Growth |
 | cracking | Cracking | Pavement_Cracking, Pavement_Alligator Cracking |
 
 Vendor ids are compared after trimming, uppercasing and removing a trailing `_<survey id>`.

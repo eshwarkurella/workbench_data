@@ -330,14 +330,16 @@ def field(rows, col):
 
 # ── line or point ────────────────────────────────────────────────────────────────────────────────────────
 # line defects, compared with key() (case / spaces / separators ignored); every other type is a point.
-# defect_type_clean is needed for the types the DL sends as "Other", and is only filled on rows with a vendor id
-LINE_TYPES = {"pavementmarkingvisibility", "paintingissuekerb", "cracking"}
-LINE_TYPES_CLEAN = {"pavementmarkingfadednonvisible", "kerbfadedpainting", "shouldersvegetationgrowth",
-                    "pavementcracking", "pavementalligatorcracking"}
+# Every name is looked for in defect_type and in defect_type_clean: older dumps send e.g. vegetation as "Other" with
+# the name in defect_type_clean, newer ones have "Shoulders Vegetation Growth" in defect_type itself
+LINE_TYPES = {"pavementmarkingvisibility", "pavementmarkingfadednonvisible",  # faded pavement marking
+              "paintingissuekerb", "kerbfadedpainting",                       # faded kerb painting
+              "shouldersvegetationgrowth",                                    # shoulder vegetation growth
+              "cracking", "pavementcracking", "pavementalligatorcracking"}    # cracking
 
 
 def is_line_type(df):
-    return df["defect_type"].map(key).isin(LINE_TYPES) | df["defect_type_clean"].map(key).isin(LINE_TYPES_CLEAN)
+    return df["defect_type"].map(key).isin(LINE_TYPES) | df["defect_type_clean"].map(key).isin(LINE_TYPES)
 
 
 # ── which rows to map ─────────────────────────────────────────────────────────────────────────────────────
@@ -544,6 +546,8 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "dl_rows_mapped": int(len(v)),
         "line_type_rows": int(v["_line"].sum()),
         "point_type_rows": int((~v["_line"]).sum()),
+        "line_types": by_src(v.loc[v["_line"], "defect_type"]),
+        "point_types": by_src(v.loc[~v["_line"], "defect_type"]),
         "master_line_dl": int(len(P)),
         "master_line_dl_by_source": by_src(P["source_system"]),
         "child_line_dl": int(len(C)),
@@ -658,7 +662,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     target.replace_folder(day_parts, latest)
 
     show = ["input", "environment", "dl_file", "row_filter", "match_sources", "dl_rows_mapped_by_source", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
-            "dl_rows_mapped", "line_type_rows", "point_type_rows", "master_line_dl", "child_line_dl", "children_from_workbench_only",
+            "dl_rows_mapped", "line_type_rows", "point_type_rows", "line_types", "point_types", "master_line_dl", "child_line_dl", "children_from_workbench_only",
             "master_point", "master_point_by_match", "skipped_defect_code_not_real", "unmatched", "unmatched_by_reason",
             "check_parents_points_unmatched", "defect_type_not_in_master",
             "ucc_9_to_0_rows", "upc_not_in_master_rows", "upc_not_in_master"]
