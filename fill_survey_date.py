@@ -7,7 +7,7 @@ fills the rows that were already there (or that another job loads). Only empty v
     python fill_survey_date.py --apply     # commit
     python fill_survey_date.py --env uat   # another environment
 
-If a table has no survey_date column, the script names it and nothing is committed.
+A table without a survey_date column is named and skipped; the others are still filled.
 """
 
 import argparse
@@ -59,9 +59,8 @@ def main():
             print(f"  {t:<16} {total:>9,} rows | filled now {filled:>9,} | still empty {total - have:>7,}")
 
         if missing:
-            conn.rollback()
-            print(f"\n  no survey_date column in: {', '.join(missing)}. Nothing was written.")
-        elif a.apply:
+            print(f"  skipped, no survey_date column: {', '.join(missing)}")
+        if a.apply:
             conn.commit()
             print("  DONE: committed")
         else:
