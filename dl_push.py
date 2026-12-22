@@ -182,7 +182,8 @@ def update_rows(cur, schema, t, key, cols, rows, tcols, scope=None, stamp=None):
                             " END").format(c=sql.Identifier(stamp)))
     where = sql.SQL("t.{} = v.k").format(sql.Identifier(key))
     if scope:
-        where += sql.SQL(" AND t.{} = ANY({})").format(sql.Identifier(scope[0]), sql.Literal(list(scope[1])))
+        where += sql.SQL(" AND (t.{c} = ANY({v}::text[]) OR t.{c} IS NULL)").format(
+            c=sql.Identifier(scope[0]), v=sql.Literal(list(scope[1])))
     stmt = sql.SQL("UPDATE {} AS t SET {} FROM (VALUES %s) AS v({}) WHERE {}").format(
         tbl(schema, t), sql.SQL(", ").join(sets),
         sql.SQL(", ").join(map(sql.Identifier, ["k"] + cols + (["_ts"] if stamp else []))), where)
@@ -284,9 +285,10 @@ def sync_points(cur, schema, t, M_all, max_share, delete_missing=False):
     upd = [c for c in POINT_UPDATE if c in use]
     stored = (sql.SQL("NULLIF(raw_payload::text, '')::jsonb ->> 'source_last_update'") if "raw_payload" in cols
               else sql.SQL("NULL"))
-    cur.execute(sql.SQL("SELECT defect_code, is_deleted, {}{} FROM {} WHERE defect_code IS NOT NULL AND source_system = ANY(%s)"
+    cur.execute(sql.SQL("SELECT defect_code, is_deleted, {}{} FROM {} WHERE defect_code IS NOT NULL AND (source_system = ANY(%s::text[]) "
+                        "OR (source_system IS NULL AND defect_code = ANY(%s)))"  # DL rows can have a blank source
                         ).format(stored, sql.SQL("").join(sql.SQL(", {}").format(sql.Identifier(c)) for c in upd),
-                                 tbl(schema, t)), (sources,))
+                                 tbl(schema, t)), (sources, M["defect_code"].tolist()))
     db = {r[0]: {"deleted": bool(r[1]), "ts": r[2], "vals": r[3:]} for r in cur.fetchall()}
     today = set(M_all["defect_code"].dropna())
     gone = [k for k, v in db.items() if not v["deleted"] and k not in today] if delete_missing else []

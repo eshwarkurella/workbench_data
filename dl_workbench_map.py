@@ -5,9 +5,11 @@ Inputs (.env, local or s3://):
                         e.g. s3://nhai-dhms-uat/data-lake-dump/Clean_RM_Dump/defect_details
     WORKBENCH_PATH      folder with public.workbench_defects and public.workbench_defect_children
                         (.parquet preferred, else .csv), i.e. the latest/<db>/ folder of export_to_s3.py
-    MATCH_SOURCES       DL sources to map (default DASHCAM); blank = every source
+    ROW_FILTER          which DL rows to map: source (default) = every row of MATCH_SOURCES;
+                        vendor_id = every row with a vendor id, whatever its source
+    MATCH_SOURCES       DL sources to map with ROW_FILTER=source (default DASHCAM); blank = every source
 
-Every DL row of MATCH_SOURCES (any status) is mapped. The defect type decides line or point (is_line_type):
+Every row ROW_FILTER selects (any status) is mapped. The defect type decides line or point (is_line_type):
 faded pavement marking, faded kerb painting, shoulder vegetation growth and cracking are line defects, all others
 are points. The vendor id is compared after trimming, uppercasing and removing a trailing _<survey id>:
     line parent  a line type whose vendor id is a workbench PAR-… id, or the vendor_defect_id of a workbench child
@@ -338,13 +340,33 @@ def is_line_type(df):
     return df["defect_type"].map(key).isin(LINE_TYPES) | df["defect_type_clean"].map(key).isin(LINE_TYPES_CLEAN)
 
 
+# ── which rows to map ─────────────────────────────────────────────────────────────────────────────────────
+def row_filter():
+    """(ROW_FILTER, sources) from .env: ('source', MATCH_SOURCES) or ('vendor_id', ())."""
+    mode = os.getenv("ROW_FILTER", "").strip().lower() or "source"
+    if mode not in ("source", "vendor_id"):
+        sys.exit(f"ROW_FILTER must be source or vendor_id (got {mode!r})")
+    if mode == "vendor_id":
+        return mode, ()
+    src = os.getenv("MATCH_SOURCES")
+    return mode, tuple(s.strip() for s in (src if src is not None else "DASHCAM").split(",") if s.strip())
+
+
+def selected(dl, vid_col, mode, sources):
+    """True for the rows to map."""
+    if mode == "vendor_id":
+        return dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")
+    if not sources:
+        return pd.Series(True, index=dl.index)
+    return dl["source"].fillna("").str.strip().str.upper().isin({s.upper() for s in sources})
+
+
 # ── mapping ──────────────────────────────────────────────────────────────────────────────────────────────
-def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None):
+def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None, mode="source"):
     """Returns ({output name: DataFrame}, summary)."""
     dl_cols = list(dl.columns)
     has_vid = dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")
-    in_src = dl["source"].fillna("").str.strip().str.upper().isin({s.upper() for s in sources}) if sources \
-        else pd.Series(True, index=dl.index)
+    in_src = selected(dl, vid_col, mode, sources)
     ok_code = real_code(dl["defect_code"]) if "defect_code" in dl else pd.Series(True, index=dl.index)
     bad_code = dl[in_src & ~ok_code]
     v = dl[in_src & ok_code].copy()
@@ -510,7 +532,9 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     by_src = lambda s: s.fillna("<blank>").value_counts().to_dict()
     summary = {
         "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "row_filter": mode,
         "match_sources": list(sources) if sources else "all",
+        "dl_rows_mapped_by_source": by_src(v["source"]),
         "dl_rows": int(len(dl)),
         "dl_rows_with_vendor_id": int(has_vid.sum()),
         "dl_rows_with_vendor_id_other_sources_skipped": int((has_vid & ~in_src).sum()),
@@ -590,8 +614,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     if not dl_path or not wb_path:
         sys.exit(f"Set {need} and WORKBENCH_PATH in .env (or pass --input / --workbench).")
     vid_col = os.getenv("DL_VENDOR_ID_COLUMN", "").strip() or "vendor_defect_id"
-    src_setting = os.getenv("MATCH_SOURCES")
-    sources = tuple(s.strip() for s in (src_setting if src_setting is not None else "DASHCAM").split(",") if s.strip())
+    mode, sources = row_filter()
 
     target = make_target(a.local)
     d = datetime.fromisoformat(a.date).date() if a.date else datetime.now(timezone.utc).date()
@@ -616,7 +639,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     else:
         print(f"  {envname.upper()}_MASTER_PATH not set: defect type and UPC ids left empty")
 
-    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup)
+    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup, mode)
     summary = {"input": name, "environment": envname, "dl_file": dl_file, "workbench_path": wb_path, "master_path": masters,
                **summary}
 
@@ -631,7 +654,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
         target.upload(sp, *day_parts, "summary.json")
     target.replace_folder(day_parts, latest)
 
-    show = ["input", "environment", "dl_file", "match_sources", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
+    show = ["input", "environment", "dl_file", "row_filter", "match_sources", "dl_rows_mapped_by_source", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
             "dl_rows_mapped", "line_type_rows", "point_type_rows", "master_line_dl", "child_line_dl", "children_from_workbench_only",
             "master_point", "master_point_by_match", "skipped_defect_code_not_real", "unmatched", "unmatched_by_reason",
             "check_parents_points_unmatched", "defect_type_not_in_master",

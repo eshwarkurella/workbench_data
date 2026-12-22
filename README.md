@@ -101,7 +101,16 @@ python dl_workbench_map.py --local out     # output to a local folder
 python dl_workbench_map.py --dl data/defect_details_031226000_n.csv --workbench data --local out
 ```
 
-Mapped: every DL row of `MATCH_SOURCES` (default `DASHCAM`; blank = every source), any status. The defect type decides
+Which rows are mapped (any status) is set in `.env`; the same setting is used for the DL dump, RMM and `check_mapping.py`:
+
+| `ROW_FILTER` | rows |
+|---|---|
+| `source` (default) | every row of `MATCH_SOURCES` (default `DASHCAM`; blank = every source), with or without a vendor id |
+| `vendor_id` | every row with a vendor id, whatever its source (`MATCH_SOURCES` is ignored); rows without one are left out |
+
+Do not combine a changed `ROW_FILTER` with `dl_push.py --delete-missing`: rows the new filter leaves out count as missing.
+
+The defect type decides
 line or point (`LINE_TYPES` / `LINE_TYPES_CLEAN` in `dl_workbench_map.py`). Line types:
 
 | line type | DL `defect_type` | or DL `defect_type_clean` |

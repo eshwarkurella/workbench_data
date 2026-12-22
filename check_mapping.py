@@ -110,11 +110,11 @@ def main():
         from rmm_workbench_map import rmm_to_dl
         dl = rmm_to_dl(dl)
     vid = os.getenv("DL_VENDOR_ID_COLUMN", "").strip() or "vendor_defect_id"
-    src_setting = os.getenv("MATCH_SOURCES")
-    sources = {s.strip().upper() for s in (src_setting if src_setting is not None else "DASHCAM").split(",") if s.strip()}
     dl = dl.apply(lambda c: c.map(lambda x: (x.strip() or None) if isinstance(x, str) else x))
-    if sources:
-        dl = dl[dl["source"].fillna("").str.upper().isin(sources)]
+    mode, sources = m.row_filter()
+    if summary.get("row_filter", mode) != mode:
+        sys.exit(f"The output was made with ROW_FILTER={summary['row_filter']}, .env now says {mode}: rerun the mapper.")
+    dl = dl[m.selected(dl, vid, mode, sources)]
     dl = dl[m.real_code(dl["defect_code"])]  # the mapper leaves out test ids (D/TEST/...)
     dl["ucc"] = dl["ucc"].map(m.fix_ucc)  # the mapper matches and pushes the UCC with its 11th character 9 -> 0
     has_vid = dl[vid].notna()
@@ -214,8 +214,6 @@ def main():
             if oc not in df.columns:
                 continue
             inp = df["defect_code"].map(by_code[ic]) if ic in by_code.columns else pd.Series(None, index=df.index)
-            if ic == "source":
-                inp = inp.str.upper()
             ok = pd.Series([txt(x) == txt(y) for x, y in zip(df[oc], inp)])
             ck.add(f"value {t}.{oc} = input {ic}", ok,
                    pd.DataFrame({"defect_code": df["defect_code"], "output": df[oc], "input": inp}))
