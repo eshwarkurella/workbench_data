@@ -22,7 +22,7 @@ RMM -> DL columns
     other RMM columns (id, defect_case_id, due_date, lane, side, ...) are kept with the row (points: raw_payload)
 When a datalake_defect_id appears more than once, the row with the latest last_update_date is used.
 Line or point is decided by the defect type, as in dl_workbench_map.py. Rows without a vendor id
-(payload.vendorDefectID empty): line types go to `unmatched` (not pushed), other types to master_point as they are
+(payload.vendorDefectID empty): line types are line parents without children, other types to master_point as they are
 (raw_payload.workbench.matched_via = 'no vendor id').
 """
 

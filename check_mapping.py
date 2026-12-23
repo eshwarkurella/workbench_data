@@ -5,10 +5,11 @@ input file it used (summary.json), the workbench tables and the masters, and che
 
   coverage    every input row of our source is in exactly one place: parent, point or unmatched
   type        parents and unmatched are line types only, points are never a line type
-  match       parent: the input vendor id IS one of the workbench parent's children (or the parent id)
+  match       parent: the input vendor id IS one of the workbench parent's children (or the parent id);
+              without a vendor id: no workbench parent id and 0 children
               point:  the workbench defect, when there is one, IS the input vendor id's; without one, the vendor id
               is empty or really not in the workbench
-              unmatched: the reason is true (no vendor id / not in the workbench / no children there)
+              unmatched: the reason is true (not in the workbench / no children there)
   children    child_line_dl has every workbench child of every parent, no others, parent_id right
   values      status, UPC, dates, chainages, lat / long, source = the input row's values
   masters     defect_type_id / upc_id / piu_id / state_id = the master row of the input's defect type / UPC
@@ -154,6 +155,13 @@ def main():
                df[["defect_code"]].assign(defect_type=df["defect_code"].map(by_code["defect_type"])))
 
     # ── match: parents ──
+    pv = P["defect_code"].map(by_code["_vid"])
+    lone = P["workbench_parent_id"].map(txt).isin(["", "nan"])
+    ck.add("parent: no workbench parent id only for rows without a vendor id", lone == ~pv.astype(bool),
+           P[["defect_code", "workbench_parent_id"]])
+    ck.add("parent: without a vendor id = 0 children", ~lone | (pd.to_numeric(P["child_count"]) == 0),
+           P[["defect_code", "child_count"]])
+    P_all, P = P, P[~lone].reset_index(drop=True)  # the workbench checks: parents with a workbench parent id
     pk = P["defect_code"].map(by_code["_key"])
     ok = [k in child_keys.get(p, set()) or k == wd_key.get(p) for k, p in zip(pk, P["workbench_parent_id"])]
     ck.add("parent: input vendor id is a child (or the parent) in the workbench", pd.Series(ok),
@@ -190,8 +198,7 @@ def main():
     uv = U["defect_code"].map(by_code["_vid"])
     first = U["reason"] == "vendor id not in workbench"
     no_kid_keys = {k for i, k in wd_key.items() if i not in kids.index}
-    truth = {"no vendor id": lambda k, v: not v,
-             "vendor id not in workbench": lambda k, v: bool(v) and k not in all_keys,
+    truth = {"vendor id not in workbench": lambda k, v: bool(v) and k not in all_keys,
              "workbench defect has no children": lambda k, v: k in no_kid_keys,
              "second DL row for an already matched parent": lambda k, v: k in all_keys}
     ck.add("unmatched: the reason is true", pd.Series([truth[r](k, v) for r, k, v in zip(U["reason"], uk, uv)]),
@@ -213,6 +220,7 @@ def main():
     ck.add("children: survey_date = the parent's", pd.Series([txt(x) == txt(psd.get(p)) for x, p in zip(C["survey_date"], C["parent_id"])]),
            C[["child_id", "parent_id", "survey_date"]])
 
+    P = P_all
     # ── values ──
     for t, df in (("master_point", M), ("master_line_dl", P)):
         for oc, ic in VALUE_COLS[t].items():

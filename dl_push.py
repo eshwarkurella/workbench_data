@@ -12,7 +12,7 @@ is updated only when the incoming date is newer than the stored one; a row witho
 the DL dump) takes any change, and undated data (DL dump) never overwrites a row that has a date.
 --delete-missing: the old full sync (missing rows marked is_deleted = true, deleted_at = now()); only for a file that
 holds every defect.
-Keys: master_line_dl.workbench_parent_id, child_line_dl.child_id, master_point.defect_code (D/261206/0001).
+Keys: master_line_dl.workbench_parent_id (defect_code when it is empty: defects without a vendor id), child_line_dl.child_id, master_point.defect_code (D/261206/0001).
 Points: status, atr_status, defect_closed_date, atr_image are compared.
 
 DRY RUN by default: everything runs inside one transaction, which is rolled back. --apply commits.
@@ -318,6 +318,58 @@ def sync_points(cur, schema, t, M_all, max_share, delete_missing=False):
     return mass, apply
 
 
+def link_parents(cur, schema, t, P, cols):
+    """A defect that was pushed without a vendor id (workbench_parent_id empty) and now has one: its row gets the
+    workbench parent id and data, so it is not inserted a second time. Status follows the normal update after this."""
+    cur.execute(sql.SQL("SELECT defect_code FROM {} WHERE workbench_parent_id IS NULL AND defect_code = ANY(%s)").format(
+        tbl(schema, t)), (P["defect_code"].dropna().tolist(),))
+    codes = {r[0] for r in cur.fetchall()}
+    if not codes:
+        return 0
+    cur.execute(sql.SQL("SELECT workbench_parent_id FROM {} WHERE workbench_parent_id = ANY(%s)").format(
+        tbl(schema, t)), (P["workbench_parent_id"].tolist(),))
+    taken = {r[0] for r in cur.fetchall()}
+    L = P[P["defect_code"].isin(codes) & ~P["workbench_parent_id"].isin(taken)].drop_duplicates("defect_code")
+    if not len(L):
+        return 0
+    use = [c for c in L.columns if c in cols and
+           (c in ("workbench_parent_id", "matched_via", "child_count", "vendor_defect_id", "survey_id") or c.startswith("wb_"))]
+    L = json_images(L, use, cols)
+    wb = L["metadata"].map(lambda s: json.dumps((json.loads(s) if s else {}).get("workbench") or {}))
+    rows = [tuple([k] + [clean(x) for x in vals] + [w])
+            for (k, *vals), w in zip(L[["defect_code"] + use].itertuples(index=False, name=None), wb)]
+    sets = [sql.SQL("{c} = v.{c}::" + cols[c]["type"]).format(c=sql.Identifier(c)) for c in use]
+    if "metadata" in cols:
+        sets.append(sql.SQL("metadata = (COALESCE(NULLIF(t.metadata::text, '')::jsonb, '{{}}'::jsonb) || "
+                            "jsonb_build_object('workbench', v._wb::jsonb))::" + cols["metadata"]["type"]).format())
+    execute_values(cur, sql.SQL("UPDATE {} AS t SET {} FROM (VALUES %s) AS v({}) "
+                                "WHERE t.defect_code = v.k AND t.workbench_parent_id IS NULL").format(
+        tbl(schema, t), sql.SQL(", ").join(sets), sql.SQL(", ").join(map(sql.Identifier, ["k"] + use + ["_wb"]))),
+        rows, page_size=1000)
+    return len(rows)
+
+
+def sync_lone_parents(cur, schema, t, L, use, cols, upd, stored):
+    """Line parents without a vendor id (workbench_parent_id empty): inserted / updated by defect_code, the Datalake id."""
+    L = L[L["defect_code"].map(clean).notna()].drop_duplicates("defect_code")
+    cur.execute(sql.SQL("SELECT defect_code, is_deleted, {}, {} FROM {} WHERE defect_code = ANY(%s)").format(
+        stored, sql.SQL(", ").join(map(sql.Identifier, upd)), tbl(schema, t)), (L["defect_code"].tolist(),))
+    db = {r[0]: {"deleted": bool(r[1]), "ts": r[2], "vals": r[3:]} for r in cur.fetchall()}
+    chg, older = [], 0
+    for (k, *vals), s in zip(L[["defect_code"] + upd].itertuples(index=False, name=None), L["metadata"].map(stamp_of)):
+        if k not in db or not (db[k]["deleted"] or not all(same(x, y) for x, y in zip(vals, db[k]["vals"]))):
+            continue
+        if newer(s, db[k]["ts"]):
+            chg.append(tuple([k] + [clean(x) for x in vals] + [s]))
+        else:
+            older += 1
+    new = L[~L["defect_code"].isin(db.keys())]
+    insert(cur, schema, t, new, use, cols)
+    return {"parents_without_vendor_id_in_file": len(L), "parents_without_vendor_id_inserted": len(new),
+            "parents_without_vendor_id_updated": update_rows(cur, schema, t, "defect_code", upd, chg, cols, stamp="metadata"),
+            "parents_without_vendor_id_not_updated_db_newer": older}
+
+
 def main():
     ap = argparse.ArgumentParser(description="Sync DL line parents / children into DHMS Postgres")
     ap.add_argument("--from", dest="src", help="Folder with master_line_dl / child_line_dl "
@@ -374,7 +426,10 @@ def main():
         if problems:
             raise RuntimeError(f"NOT NULL columns (no default) we have no value for: {problems}")
 
-        # ── parents ──
+        # ── parents (the ones without a workbench parent id are synced on their Datalake id) ──
+        has_id = P["workbench_parent_id"].map(clean).notna()
+        lone, P = P[~has_id], P[has_id].copy()
+        linked = link_parents(cur, schema, pt, P, pcols) if len(P) else 0
         p_upd = [c for c in LINE_UPDATE if c in pcols and (c == "current_status" or c in P.columns)]
         stored = (sql.SQL("NULLIF(metadata::text, '')::jsonb ->> 'source_last_update'") if "metadata" in pcols
                   else sql.SQL("NULL"))
@@ -394,6 +449,8 @@ def main():
                 chg_p.append(tuple([k] + [clean(x) for x in vals] + [s]))
             else:
                 p_older += 1
+
+        lone_report = sync_lone_parents(cur, schema, pt, lone, p_use, pcols, p_upd, stored) if len(lone) else {}
 
         # ── children (of every parent of ours in the table, plus the new ones) ──
         ids = insert(cur, schema, pt, new_p, p_use, pcols, returning=True)
@@ -429,6 +486,7 @@ def main():
             "parents_status_updated": update_rows(cur, schema, pt, "workbench_parent_id", p_upd, chg_p, pcols,
                                                   stamp="metadata"),
             "parents_updated_columns": p_upd,
+            "parents_linked_to_workbench": linked, **lone_report,
             "parents_not_updated_db_newer": p_older,
             "parents_marked_deleted": mark_deleted(cur, schema, pt, "workbench_parent_id", gone_p, pcols),
             "children_in_table_before": len(db_c), "children_inserted": len(new_c),
@@ -458,7 +516,9 @@ def main():
         json.dump(report, fh, indent=2, default=str)
     show = ["mode", "deletes", "environment", "database", "parents_skipped_upc_not_in_master", "children_skipped_upc_not_in_master",
             "child_parent_id", "parents_in_table_before", "parents_inserted", "parents_status_updated",
-            "parents_not_updated_db_newer", "parents_marked_deleted", "children_in_table_before", "children_inserted", "children_status_updated",
+            "parents_not_updated_db_newer", "parents_marked_deleted", "parents_linked_to_workbench",
+            "parents_without_vendor_id_in_file", "parents_without_vendor_id_inserted", "parents_without_vendor_id_updated",
+            "parents_without_vendor_id_not_updated_db_newer", "children_in_table_before", "children_inserted", "children_status_updated",
             "children_marked_deleted", "points_skipped_upc_not_in_master", "point_sources", "points_in_table_before",
             "points_inserted", "points_updated", "points_not_updated_db_newer", "points_marked_deleted", "result"]
     print(json.dumps({k: report[k] for k in show if k in report}, indent=2, default=str))

@@ -16,7 +16,9 @@ are points. The vendor id is compared after trimming, uppercasing and removing a
                  (the DL carries one child's id), and that parent has children (one is enough). The DL row is the
                  parent; every workbench child of that parent goes to the child table, also those the DL lacks.
     point        every other type, with or without a vendor id; workbench data is added when the vendor id matches.
-    unmatched    line types that cannot be linked to a workbench parent (no vendor id, not in the workbench, ...);
+                 A line type without a vendor id is a line parent too, with workbench_parent_id empty and no children;
+                 its key is the Datalake id (defect_code).
+    unmatched    line types with a vendor id that cannot be linked to a workbench parent (not in the workbench, ...);
                  not pushed, the reason column says why.
     upc_not_in_master   points and line parents whose UPC is not in master_upc_project (dl_push.py skips them).
 
@@ -412,6 +414,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     # ---- line parents: one DL row per workbench parent ----
     par = v[v["_line"] & v["workbench_parent_id"].notna()]
     par = par[~par["workbench_parent_id"].duplicated(keep="first")].copy()
+    pinfo = par.set_index("workbench_parent_id")
+    # line types without a vendor id: parents without a workbench parent id and without children
+    lone = v[v["_line"] & ~v["_vid"]].copy()
+    lone["matched_via"] = "no vendor id"
+    par = pd.concat([par, lone])
 
     # ---- children: every workbench child of those parents ----
     dl_by_key = dict(zip(v["_key"], v["defect_id"]))
@@ -434,7 +441,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["is_breached"] = "true"  # DL defects are pushed as breached
     P["workbench_parent_id"] = par["workbench_parent_id"]
     P["matched_via"] = par["matched_via"]
-    P["child_count"] = par["workbench_parent_id"].map(kids_n).astype(int)
+    P["child_count"] = par["workbench_parent_id"].map(kids_n).fillna(0).astype(int)
     # upc_project_id: master_upc_project id of the UPC (empty = UPC not in the master; dl_push.py skips those)
     P["metadata"] = [jdump({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
                                  "upc_project_id": u, "ucc": ui, "source_last_update": ts,
@@ -450,7 +457,6 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P = pd.concat([P, wb_columns(par["workbench_parent_id"].map(wd_data))], axis=1)
 
     # child_line_dl
-    pinfo = par.set_index("workbench_parent_id")
     C = pd.DataFrame(None, index=ch.index, columns=["id", "parent_id", "child_id"] + LINE_COLS[1:], dtype=object)
     C["parent_id"] = ch["parent_id"]
     C["child_id"] = ch["child_id"]
@@ -530,7 +536,6 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     um = v[~v.index.isin(par.index) & ~v.index.isin(pts.index)].copy()
     um["reason"] = "vendor id not in workbench"
     um.loc[um["_key"].isin(no_kids["_key"].dropna()), "reason"] = "workbench defect has no children"
-    um.loc[~um["_vid"], "reason"] = "no vendor id"
     um.loc[um["workbench_parent_id"].notna(), "reason"] = "second DL row for an already matched parent"
     U = um[dl_cols + ["reason"]]
 
@@ -549,6 +554,7 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "line_types": by_src(v.loc[v["_line"], "defect_type"]),
         "point_types": by_src(v.loc[~v["_line"], "defect_type"]),
         "master_line_dl": int(len(P)),
+        "master_line_dl_without_vendor_id": int(len(lone)),
         "master_line_dl_by_source": by_src(P["source_system"]),
         "child_line_dl": int(len(C)),
         "children_in_dl": int(ch["child_in_dl"].sum()),
@@ -662,7 +668,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     target.replace_folder(day_parts, latest)
 
     show = ["input", "environment", "dl_file", "row_filter", "match_sources", "dl_rows_mapped_by_source", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
-            "dl_rows_mapped", "line_type_rows", "point_type_rows", "line_types", "point_types", "master_line_dl", "child_line_dl", "children_from_workbench_only",
+            "dl_rows_mapped", "line_type_rows", "point_type_rows", "line_types", "point_types", "master_line_dl", "master_line_dl_without_vendor_id", "child_line_dl", "children_from_workbench_only",
             "master_point", "master_point_by_match", "skipped_defect_code_not_real", "unmatched", "unmatched_by_reason",
             "check_parents_points_unmatched", "defect_type_not_in_master",
             "ucc_9_to_0_rows", "upc_not_in_master_rows", "upc_not_in_master"]

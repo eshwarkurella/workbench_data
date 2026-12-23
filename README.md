@@ -125,9 +125,12 @@ Vendor ids are compared after trimming, uppercasing and removing a trailing `_<s
 - **line parent**: a line type whose vendor id is a workbench child's `vendor_defect_id` (the DL carries one child's id,
   not the `PAR-…` id) or a `PAR-…` id, and that parent has children (one is enough). The DL row is the parent; all
   children of that parent go to the child table, also those the DL does not have.
+- **line parent without a vendor id**: a line type without a vendor id is a line parent with `workbench_parent_id` empty,
+  `child_count` 0, no children and `matched_via` = `no vendor id`. Its key is the Datalake id (`defect_code`). When it gets a
+  vendor id later, `dl_push.py` links the same row to the workbench parent (`parents_linked_to_workbench`) and adds the children.
 - **point**: every other type, with or without a vendor id. Workbench data is added when the vendor id matches
   (`raw_payload.workbench.matched_via` says how, or `no vendor id` / `vendor id not in workbench`).
-- **unmatched**: line types without a workbench parent; not pushed for now. `reason`: `no vendor id`, `vendor id not in
+- **unmatched**: line types with a vendor id but no workbench parent; not pushed for now. `reason`: `vendor id not in
   workbench`, `workbench defect has no children`, `second DL row for an already matched parent`.
 - An `Other` row without `defect_type_clean` (every row without a vendor id) cannot be recognised as vegetation: point.
 - Only real Datalake defect ids (`defect_code` like `D/260909/0293`, `DEFECT_CODE_REGEX`) are mapped; test rows such
@@ -162,13 +165,13 @@ as `ucc` in `metadata` / `raw_payload`. `summary.json` counts the rows as `ucc_9
 | `master_point` | point | DL values as is (`upc` = DL `ucc`, chainages + `_m`), `defect_image` = workbench `imageUrl`; `raw_payload` = `{"defect_type", "asset_name", "dl": {DL row}, "workbench": {…}}` |
 | `master_line_dl` | line parent | `upc`, `source_system`, `record_level` = PARENT, `current_status`; `workbench_parent_id`, `matched_via`, `child_count`, DL values (`dl_defect_id`, chainages, dates, …), `wb_` chainages / lat-lon / severity / image; `metadata` = `{"defect_type", "dl_defect_type", "defect_type_clean", "asset_name", "workbench": {…}}` |
 | `child_line_dl` | workbench child | `parent_id` = `master_line_dl.workbench_parent_id`, `child_id`, `record_level` = CHILD, `current_status` = workbench status; `parent_dl_defect_id`, `position`, `is_middle`, `is_dl_parent_row`, `wb_` chainages / lat-lon / severity / image; `metadata` = `{"defect_type", "wb_defect_type", "asset_name", "workbench": {…}}` |
-| `unmatched` | line-type DL row without a workbench parent | DL columns, `reason` |
+| `unmatched` | line-type DL row with a vendor id but no workbench parent | DL columns, `reason` |
 | `summary.json` | | counts |
 
 On the 03-12-2026 dump (DASHCAM): 117,511 rows -> 1,736 line parents with 1,910 children (174 from the workbench only),
-74,870 points, 40,905 unmatched line-type rows (40,591 without a vendor id).
+40,591 line parents without a vendor id, 74,870 points, 314 unmatched line-type rows.
 
-Still to do: final child table schema; line types without a vendor id; the "Other" -> clean
+Still to do: final child table schema; the "Other" -> clean
 (defect type, asset name) map.
 
 The `dl_analysis/` scripts read local files from `data/` (git-ignored): run them from a folder holding
@@ -188,8 +191,8 @@ python rmm_workbench_map.py --env dic_staging
 
 - `datalake_defect_id` (D/261206/0001) = the DL dump's `defect_code`; `payload.vendorDefectID` = `vendor_defect_id`.
 - One row per `datalake_defect_id` (latest `last_update_date`). `source` upper-cased (Dashcam = DASHCAM).
-- Line or point by defect type, as for the DL dump. Rows without a vendor id (`payload.vendorDefectID` empty): line types go
-  to `unmatched`, other types to `master_point` (`raw_payload.workbench.matched_via` = `no vendor id`).
+- Line or point by defect type, as for the DL dump. Rows without a vendor id (`payload.vendorDefectID` empty): line types are
+  line parents without children, other types to `master_point` (`raw_payload.workbench.matched_via` = `no vendor id`).
 - Points are synced on `defect_code`, lines on `workbench_parent_id`, children on `child_id`: the same in both inputs,
   so switching from the DL dump to RMM updates the rows already pushed instead of inserting them again.
 
