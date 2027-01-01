@@ -12,7 +12,8 @@ input file it used (summary.json), the workbench tables and the masters, and che
               unmatched: the reason is true (not in the workbench / no children there)
   children    child_line_dl has every workbench child of every parent, no others, parent_id right
   values      status, UPC, dates, chainages, lat / long, source = the input row's values
-  masters     defect_type_id / upc_id / piu_id / state_id = the master row of the input's defect type / UPC
+  masters     defect_type_id / upc_id / piu_id / state_id = the master row of the input's defect type and asset
+              (after the defect type map) / UPC
 
 Prints a pass / fail count per check with up to 3 failing examples, then 3 sample rows input vs output.
 Exit code 1 when a check fails. Reads only; writes nothing.
@@ -95,6 +96,7 @@ def main():
     ap.add_argument("--file", help="Input file (default: the one in the output's summary.json)")
     ap.add_argument("--workbench", help="Workbench folder (default: WORKBENCH_PATH)")
     ap.add_argument("--masters", help="Masters folder (default: <ENV>_MASTER_PATH)")
+    ap.add_argument("--type-map", help="Defect type map (default: the one in the output's summary.json)")
     a = ap.parse_args()
     envname = m.active_env(a.env)
     out = a.out or os.getenv("S3_ROOT", "").rstrip("/") + f"/{m.OUT_DIR}/{envname}/latest"
@@ -119,6 +121,10 @@ def main():
     dl = dl[m.selected(dl, vid, mode, sources)]
     dl = dl[m.real_code(dl["defect_code"])]  # the mapper leaves out test ids (D/TEST/...)
     dl["ucc"] = dl["ucc"].map(m.fix_ucc)  # the mapper matches and pushes the UCC with its 11th character 9 -> 0
+    tmap_path = a.type_map or summary.get("defect_type_map")
+    if not tmap_path:
+        sys.exit("The output was made without the defect type map: rerun the mapper.")
+    dl, _ = m.apply_type_map(dl, m.read_type_map(tmap_path))  # as the mapper: final type and asset before any match
     has_vid = dl[vid].notna()
     dl = dl.assign(_vid=has_vid, _line=m.is_line_type(dl), _key=m.norm(dl[vid]).where(has_vid, None))
     code_rows = dl.groupby("defect_code").size()
@@ -235,7 +241,8 @@ def main():
     if mdt is not None and mup is not None:
         types, upcs = m.type_table(mdt), m.upc_table(mup)
         for t, df in (("master_point", M), ("master_line_dl", P)):
-            ty = df["defect_code"].map(by_code["defect_type"]).map(lambda x: (types.get(m.key(x)) or {}).get("id"))
+            ty = df["defect_code"].map(pd.Series([(m.find_type(types, t_, a_) or {}).get("id") for t_, a_ in
+                                                  zip(by_code["defect_type"], by_code["asset_name"])], index=by_code.index))
             ck.add(f"master {t}.defect_type_id", pd.Series([txt(x) == txt(y) for x, y in zip(df["defect_type_id"], ty)]),
                    pd.DataFrame({"defect_code": df["defect_code"], "output": df["defect_type_id"], "master": ty}))
             u = df["defect_code"].map(by_code["ucc"]).map(lambda x: upcs.get(m.key(x)) or {})

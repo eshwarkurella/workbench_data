@@ -110,7 +110,17 @@ Which rows are mapped (any status) is set in `.env`; the same setting is used fo
 
 Do not combine a changed `ROW_FILTER` with `dl_push.py --delete-missing`: rows the new filter leaves out count as missing.
 
-The defect type decides
+**Defect type map (DL dump and RMM), applied before any join.** The raw dashcam name in `defect_type_clean` (e.g.
+`Kerb_Faded Painting`) is looked up in the defect type map and its final defect type and asset (`Painting Issue Kerb`,
+`Road Furniture`) replace the input's; case / spaces / separators are ignored. File: `DEFECT_TYPE_MAP_PATH`, default
+`<S3_ROOT>/mappings/dashcam_defect_type_map.xlsx` (Excel or CSV; the sheet with a `Final Defect Type` column is read). It is
+read on every run, so a new version only has to be uploaded. Rows without a raw name, or with one the map does not have,
+keep their own type and asset. `summary.json` and the log show `defect_type_changed_by_map`, `defect_type_changes` and
+`raw_names_not_in_defect_type_map` (names to add). The mapper stops when the file is missing or gives one name two results.
+The values as received stay in `raw_payload.dl` (points) and `metadata.dl_defect_type` / `dl_asset_name` (parents).
+`dl_push.py` does not change the defect type of rows already in the database.
+
+The final defect type decides
 line or point (`LINE_TYPES` in `dl_workbench_map.py`; each name counts in either column). Line types:
 
 | line type | DL `defect_type` | or DL `defect_type_clean` |
@@ -141,13 +151,12 @@ Vendor ids are compared after trimming, uppercasing and removing a trailing `_<s
 
 Output under `<S3_ROOT>/dl_workbench_map/<env>/year=…/month=…/day=…/` and `…/dl_workbench_map/<env>/latest/`
 (Parquet and CSV, per `EXPORT_FORMATS`). Columns with no source yet are left empty. DL text values are trimmed
-(leading / trailing spaces). `defect_type` = DL `defect_type_clean` when present, else DL `defect_type`; on a child,
-its own workbench `defectType` (else the parent's). The DL `defect_type` stays in `raw_payload` (points) and
-`dl_defect_type` (parents).
+(leading / trailing spaces). `defect_type` = the final type of the defect type map, else the DL's;
+a child takes its parent's.
 
 Table schema: `sql/dl_workbench_map_tables.sql` (columns in the same order as the output files). Defect type and
-asset name are not columns. Ids come from the environment's masters folder (`<ENV>_MASTER_PATH`): `master_defect_type` (DL `defect_type`, cleaned
-(case / spaces / separators ignored), matched on `defect_name` -> `defect_type_id` = `asset_type_id` = `id`, asset name =
+asset name are not columns. Ids come from the environment's masters folder (`<ENV>_MASTER_PATH`): `master_defect_type` (final defect type and asset
+(case / spaces / separators ignored), matched on `defect_name` and `asset_type`, else on `defect_name` alone -> `defect_type_id` = `asset_type_id` = `id`, asset name =
 `asset_type`; children take the parent's) and `master_upc_project` (DL `ucc`
 matched on `upc`, then `alternate_upcs` -> `nh_number`, `region_id`, `piu_id`, `state_id`, `contractor_id`, `ae_ie_id`,
 `das_zone_id` only (dashcam; `nsv_zone_id` / `dams_zone_id` stay empty); `upc_id` = `id` on points). Children take the parent's UPC ids. Text values stay in `raw_payload` /

@@ -8,6 +8,12 @@ Inputs (.env, local or s3://):
     ROW_FILTER          which DL rows to map: source (default) = every row of MATCH_SOURCES;
                         vendor_id = every row with a vendor id, whatever its source
     MATCH_SOURCES       DL sources to map with ROW_FILTER=source (default DASHCAM); blank = every source
+    DEFECT_TYPE_MAP_PATH  the dashcam defect type map (Excel or CSV): raw name -> final defect type and asset;
+                        default <S3_ROOT>/mappings/dashcam_defect_type_map.xlsx
+
+First the defect type and asset are cleaned, before any join: defect_type_clean (the raw dashcam name) is looked up in
+the defect type map and its final type and asset replace the input's (apply_type_map). Rows without a raw name, or with
+one the map does not have, keep their own. The values as received stay in metadata / raw_payload.
 
 Every row ROW_FILTER selects (any status) is mapped. The defect type decides line or point (is_line_type):
 faded pavement marking, faded kerb painting, shoulder vegetation growth and cracking are line defects, all others
@@ -56,6 +62,7 @@ from export_to_s3 import FORMATS, make_target, write_files
 load_dotenv()
 
 OUT_DIR = "dl_workbench_map"
+TYPE_MAP_FILE = "mappings/dashcam_defect_type_map.xlsx"  # under S3_ROOT
 ENVS = ["uat", "staging", "dic_staging", "dic_prod"]  # .env: UAT=true / STAGING=true / DIC_STAGING=true / DIC_PROD=true
 # old single-template setting MASTER_PATH ({env}): folder name of each environment; S3 is case-sensitive
 MASTER_DIRS = {"uat": "uat", "staging": "Staging", "dic_staging": "DIC_Staging", "dic_prod": "DIC_Prod"}
@@ -179,24 +186,30 @@ def exists(path):
     return os.path.isfile(path)
 
 
-def read_any(path):
-    """CSV / Parquet / Excel, local or s3:// -> DataFrame of text (None for empty)."""
+def read_any(path, header=None):
+    """CSV / Parquet / Excel, local or s3:// -> DataFrame of text (None for empty).
+    header: of an Excel file, read the sheet that has this column (default: the first sheet)."""
     print(f"  reading {path}")
     if path.startswith("s3://"):
         bucket, key = _split(path)
         with tempfile.TemporaryDirectory() as tmp:
             local = os.path.join(tmp, os.path.basename(key))
             _s3().download_file(bucket, key, local)
-            return read_any_local(local)
-    return read_any_local(path)
+            return read_any_local(local, header)
+    return read_any_local(path, header)
 
 
-def read_any_local(path):
+def read_any_local(path, header=None):
     p = path.lower()
     if p.endswith(".csv"):
         df = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
     elif p.endswith(".parquet"):
         df = pd.read_parquet(path)
+    elif header:
+        sheets = pd.read_excel(path, dtype=str, sheet_name=None)
+        df = next((s for s in sheets.values() if key(header) in map(key, s.columns)), None)
+        if df is None:
+            sys.exit(f"No sheet with a column {header!r} in {path}. Sheets: {list(sheets)}")
     else:
         df = pd.read_excel(path, dtype=str)
     df = df.astype(object).where(df.notna(), None)
@@ -315,14 +328,62 @@ def upc_table(mup):
 
 
 def type_table(mdt):
-    """{cleaned defect_name: master_defect_type row} (first row when a name repeats)."""
+    """master_defect_type rows by (defect name, asset) and by defect name alone (first row when a name repeats)."""
     out = {}
     if mdt is None:
         return out
     for r in mdt.to_dict("records"):
-        out.setdefault(key(r.get("defect_name")), r)
-    out.pop("", None)
+        name = key(r.get("defect_name"))
+        if name:
+            out.setdefault((name, key(r.get("asset_type"))), r)
+            out.setdefault(name, r)
     return out
+
+
+def find_type(types, defect_type, asset):
+    """The master row of this type and asset ("Other" and "Pothole" exist under two assets), else of the type alone."""
+    return types.get((key(defect_type), key(asset))) or types.get(key(defect_type))
+
+
+# ── defect type map: raw dashcam name -> final defect type and asset ─────────────────────────────────────────
+def type_map_path(cli=None):
+    """--type-map, else DEFECT_TYPE_MAP_PATH, else <S3_ROOT>/mappings/dashcam_defect_type_map.xlsx."""
+    root = os.getenv("S3_ROOT", "").strip().rstrip("/")
+    return (cli or os.getenv("DEFECT_TYPE_MAP_PATH", "")).strip() or (f"{root}/{TYPE_MAP_FILE}" if root else "")
+
+
+def read_type_map(path):
+    """{key(raw name): (final defect type, final asset)}. Stops when the file is missing or contradicts itself, so
+    defects are never pushed with uncleaned types."""
+    if not path or not exists(path):
+        sys.exit(f"Defect type map not found: {path or '(no path)'}. Upload it there, or set DEFECT_TYPE_MAP_PATH in .env.")
+    df = read_any(path, header="Final Defect Type")
+    cols = {key(c): c for c in df.columns}
+    raw = next((c for k, c in cols.items() if k.startswith("exceltypeofdefect")), df.columns[0])
+    if "finalassetname" not in cols:
+        sys.exit(f"Column 'Final Asset Name' not in the defect type map. Columns: {list(df.columns)}")
+    out, clash = {}, []
+    for r, t, a in zip(df[raw], df[cols["finaldefecttype"]], df[cols["finalassetname"]]):
+        r, t, a = (str(x).strip() if x is not None else "" for x in (r, t, a))
+        if not key(r) or not t:
+            continue
+        if out.setdefault(key(r), (t, a)) != (t, a):
+            clash.append(r)
+    if clash:
+        sys.exit(f"The defect type map gives two different results for: {clash}")
+    if not out:
+        sys.exit(f"The defect type map has no rows: {path}")
+    return out
+
+
+def apply_type_map(df, tmap):
+    """The rows with defect_type / asset_name replaced by the map's, looked up by defect_type_clean."""
+    hit = df["defect_type_clean"].map(lambda x: tmap.get(key(x)))
+    found = hit.notna()
+    df = df.copy()
+    df.loc[found, "defect_type"] = hit[found].map(lambda x: x[0])
+    df.loc[found, "asset_name"] = hit[found].map(lambda x: x[1] or None)
+    return df, found
 
 
 def field(rows, col):
@@ -366,7 +427,7 @@ def selected(dl, vid_col, mode, sources):
 
 
 # ── mapping ──────────────────────────────────────────────────────────────────────────────────────────────
-def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None, mode="source"):
+def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None, mup=None, mode="source", tmap=None):
     """Returns ({output name: DataFrame}, summary)."""
     dl_cols = list(dl.columns)
     has_vid = dl[vid_col].notna() & dl[vid_col].astype(str).str.strip().ne("")
@@ -381,6 +442,14 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     # trim leading / trailing spaces in every DL text value (e.g. "Other      " -> "Other"); blank -> None
     for c in dl_cols:
         v[c] = v[c].map(lambda x: (x.strip() or None) if isinstance(x, str) else x)
+    # defect type and asset: cleaned with the defect type map before anything is matched
+    for c in ("defect_type_clean", "asset_name"):
+        if c not in v:
+            v[c] = None
+    v["_type_in"], v["_asset_in"] = v["defect_type"], v["asset_name"]
+    v, mapped = apply_type_map(v, tmap or {})
+    no_map = v.loc[v["defect_type_clean"].notna() & ~mapped, "defect_type_clean"]
+    retyped = v["_type_in"].map(key) != v["defect_type"].map(key)
     v["_line"] = is_line_type(v)
     v["_key"] = norm(v[vid_col]).where(v["_vid"], None)
     # UCC: 11th character 9 -> 0; the converted value is matched with the master and pushed as upc,
@@ -404,11 +473,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     v.loc[direct.isna() & via_child.notna(), "matched_via"] = "child vendor_defect_id"
     v["start_chainage_m"] = chainage_m(v["start_chainage"])
     v["end_chainage_m"] = chainage_m(v["end_chainage"])
-    # defect type: the DL defect_type, cleaned (case / spaces / separators ignored), matched to
-    # master_defect_type.defect_name -> defect_type_id = asset_type_id = id, asset name = asset_type
+    # defect type and asset (after the defect type map; case / spaces / separators ignored), matched to
+    # master_defect_type.defect_name and asset_type -> defect_type_id = asset_type_id = id, asset name = asset_type
     types, upcs = type_table(mdt), upc_table(mup)
     v["_type"] = v["defect_type"]
-    v["_t"] = v["_type"].map(lambda t: types.get(key(t)))
+    v["_t"] = [find_type(types, t, a) for t, a in zip(v["_type"], v["asset_name"])]
     v["_u"] = v["ucc"].map(lambda u: upcs.get(key(u)))
 
     # ---- line parents: one DL row per workbench parent ----
@@ -443,11 +512,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     P["matched_via"] = par["matched_via"]
     P["child_count"] = par["workbench_parent_id"].map(kids_n).fillna(0).astype(int)
     # upc_project_id: master_upc_project id of the UPC (empty = UPC not in the master; dl_push.py skips those)
-    P["metadata"] = [jdump({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da,
+    P["metadata"] = [jdump({"defect_type": t, "defect_type_clean": c, "asset_name": a, "dl_asset_name": da, "dl_defect_type": dt,
                                  "upc_project_id": u, "ucc": ui, "source_last_update": ts,
                                  "workbench": parse_json(wd_data.get(w))})
-                     for t, c, a, da, u, ui, w, ts in zip(par["defect_type"], par["defect_type_clean"],
-                                                          field(par["_t"], "asset_type"), par["asset_name"],
+                     for t, c, a, da, dt, u, ui, w, ts in zip(par["defect_type"], par["defect_type_clean"],
+                                                          field(par["_t"], "asset_type"), par["_asset_in"], par["_type_in"],
                                                           field(par["_u"], "id"), par["_ucc_in"],
                                                           par["workbench_parent_id"], par["_src_ts"])]
     for c in PARENT_DL_EXTRA:
@@ -524,10 +593,11 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
     M["defect_image"] = dl_img.where(dl_img.notna(), pdata.map(lambda d: d.get("imageUrl")))
     if "atr_image" in pts:
         M["atr_image"] = pts["atr_image"]
+    as_in = {"ucc": "_ucc_in", "defect_type": "_type_in", "asset_name": "_asset_in"}  # "dl": the values as received
     M["raw_payload"] = [
         jdump({"defect_type": r["_type"], "asset_name": (r["_t"] or {}).get("asset_type"),
                     "ucc": r["_ucc_in"], "source_last_update": r["_src_ts"],
-                    "dl": {c: (r["_ucc_in"] if c == "ucc" else r[c]) for c in dl_cols},
+                    "dl": {c: r[as_in.get(c, c)] for c in dl_cols},
                     "workbench": {"defect_id": r["workbench_defect_id"], "matched_via": r["matched_via"], **d}})
         for (_, r), d in zip(pts.iterrows(), pdata)
     ]
@@ -551,6 +621,12 @@ def build(dl, wd, wc, vid_col="vendor_defect_id", sources=("DASHCAM",), mdt=None
         "dl_rows_mapped": int(len(v)),
         "line_type_rows": int(v["_line"].sum()),
         "point_type_rows": int((~v["_line"]).sum()),
+        "defect_type_map_rows_matched": int(mapped.sum()),
+        "defect_type_changed_by_map": int(retyped.sum()),
+        "defect_type_changes": {f"{a} -> {b}": int(n) for (a, b), n in
+                                v[retyped].groupby(["_type_in", "defect_type"], dropna=False).size()
+                                .sort_values(ascending=False).head(10).items()},
+        "raw_names_not_in_defect_type_map": by_src(no_map),
         "line_types": by_src(v.loc[v["_line"], "defect_type"]),
         "point_types": by_src(v.loc[~v["_line"], "defect_type"]),
         "master_line_dl": int(len(P)),
@@ -608,6 +684,7 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     ap.add_argument("--workbench", help="Folder with the workbench tables (default: WORKBENCH_PATH in .env)")
     ap.add_argument("--masters", help="Folder with master_defect_type.csv / master_upc_project.csv "
                                       "(default: <ENV>_MASTER_PATH in .env)")
+    ap.add_argument("--type-map", help="Defect type map, Excel or CSV (default: DEFECT_TYPE_MAP_PATH in .env)")
     ap.add_argument("--date", help="Output folder date YYYY-MM-DD (default: today, UTC)")
     ap.add_argument("--local", help="Write into this local folder instead of S3_ROOT (for testing)")
     ap.add_argument("--env", help=f"One of {ENVS} (default: the one set to true in .env)")
@@ -628,6 +705,9 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
         sys.exit(f"Set {need} and WORKBENCH_PATH in .env (or pass --input / --workbench).")
     vid_col = os.getenv("DL_VENDOR_ID_COLUMN", "").strip() or "vendor_defect_id"
     mode, sources = row_filter()
+
+    tmap_path = type_map_path(a.type_map)
+    tmap = read_type_map(tmap_path)
 
     target = make_target(a.local)
     d = datetime.fromisoformat(a.date).date() if a.date else datetime.now(timezone.utc).date()
@@ -652,8 +732,9 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     else:
         print(f"  {envname.upper()}_MASTER_PATH not set: defect type and UPC ids left empty")
 
-    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup, mode)
+    outputs, summary = build(dl, wd, wc, vid_col, sources, mdt, mup, mode, tmap)
     summary = {"input": name, "environment": envname, "dl_file": dl_file, "workbench_path": wb_path, "master_path": masters,
+               "defect_type_map": tmap_path,
                **summary}
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -668,7 +749,8 @@ def main(name="DL", path_setting="DL_DUMP_PATH", to_dl=None, in_masters=None):
     target.replace_folder(day_parts, latest)
 
     show = ["input", "environment", "dl_file", "row_filter", "match_sources", "dl_rows_mapped_by_source", "dl_rows_with_vendor_id", "dl_rows_with_vendor_id_other_sources_skipped",
-            "dl_rows_mapped", "line_type_rows", "point_type_rows", "line_types", "point_types", "master_line_dl", "master_line_dl_without_vendor_id", "child_line_dl", "children_from_workbench_only",
+            "dl_rows_mapped", "defect_type_map", "defect_type_map_rows_matched", "defect_type_changed_by_map", "defect_type_changes",
+            "raw_names_not_in_defect_type_map", "line_type_rows", "point_type_rows", "line_types", "point_types", "master_line_dl", "master_line_dl_without_vendor_id", "child_line_dl", "children_from_workbench_only",
             "master_point", "master_point_by_match", "skipped_defect_code_not_real", "unmatched", "unmatched_by_reason",
             "check_parents_points_unmatched", "defect_type_not_in_master",
             "ucc_9_to_0_rows", "upc_not_in_master_rows", "upc_not_in_master"]
